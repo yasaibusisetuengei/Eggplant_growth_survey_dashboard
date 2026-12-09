@@ -490,7 +490,13 @@ def process_analysis(
         prev_csv_file,
     )
     csv_filename = _build_csv_filename(image_name)
-    return res_img, res_chart, summary, csv_bytes, csv_filename
+    return {
+        "res_img": res_img,
+        "res_chart": res_chart,
+        "summary": summary,
+        "csv_bytes": csv_bytes,
+        "csv_filename": csv_filename,
+    }
 
 
 # ==========================================
@@ -567,7 +573,7 @@ with col_out:
         else:
             with st.spinner("解析を実行中..."):
                 try:
-                    res_img, res_chart, summary, csv_bytes, csv_filename = process_analysis(
+                    st.session_state["anal_result"] = process_analysis(
                         engine,
                         img_source,
                         field_name,
@@ -586,24 +592,25 @@ with col_out:
                         sl_v2,
                         sl_px_cm,
                     )
-                    st.session_state["anal_result"] = (res_img, res_chart, summary, csv_bytes, csv_filename)
                 except Exception as e:
                     st.error(f"解析中にエラーが発生しました: {e}")
 
-    if "anal_result" in st.session_state:
-        res_img, res_chart, summary, csv_bytes, csv_filename = st.session_state["anal_result"]
+    cached_res = st.session_state.get("anal_result")
+    if isinstance(cached_res, dict):
         st.image(
-            res_img,
+            cached_res["res_img"],
             caption="解析結果（緑:10cm以下 / 黄:10〜15cm / 赤:15cm超）",
             use_container_width=True,
         )
-        st.image(res_chart, caption="ステータス", use_container_width=True)
-        st.text_area("サマリー", value=summary, height=150)
+        st.image(cached_res["res_chart"], caption="ステータス", use_container_width=True)
+        st.text_area("サマリー", value=cached_res["summary"], height=150)
         st.download_button(
             label="📥 成長ログCSVダウンロード",
-            data=csv_bytes,
-            file_name=csv_filename,
+            data=cached_res["csv_bytes"],
+            file_name=cached_res["csv_filename"],
             mime="text/csv",
         )
     else:
+        if "anal_result" in st.session_state:
+            del st.session_state["anal_result"]
         st.info("左側で画像を選択し、切り取り範囲を設定して「🚀 解析実行」を押してください。")
