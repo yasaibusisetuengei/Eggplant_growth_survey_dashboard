@@ -43,8 +43,10 @@ class AppConfig:
     CONF_THRESHOLD = 0.25
     NMS_THRESHOLD = 0.45
 
+    # 表示サイズ（画面上の見た目は 640px 幅、内部描画は 2倍の 1280x960 で高精細化）
     DISPLAY_WIDTH = 640
-    DISPLAY_HEIGHT = 480
+    RENDER_WIDTH = 1280
+    RENDER_HEIGHT = 960
 
     COLORS = {
         "MASK_BLUE": (255, 100, 0),
@@ -174,20 +176,20 @@ def load_engine() -> InferenceEngine:
 class UIUtils:
     @staticmethod
     def fit_display_image(
-        img_rgb: np.ndarray,
-        target_w: int = AppConfig.DISPLAY_WIDTH,
-        target_h: int = AppConfig.DISPLAY_HEIGHT,
-    ) -> np.ndarray:
-        """アスペクト比を保ったまま一定サイズ(target_w x target_h)のキャンバスに収める"""
-        h, w = img_rgb.shape[:2]
+        img: np.ndarray,
+        target_w: int = AppConfig.RENDER_WIDTH,
+        target_h: int = AppConfig.RENDER_HEIGHT,
+    ) -> Tuple[np.ndarray, float, int, int]:
+        """画像を一定サイズ(target_w x target_h)のキャンバスに収め、変換係数も返す"""
+        h, w = img.shape[:2]
         scale = min(target_w / w, target_h / h)
         new_w, new_h = max(1, int(w * scale)), max(1, int(h * scale))
-        resized = cv2.resize(img_rgb, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        resized = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_AREA)
         canvas = np.full((target_h, target_w, 3), 240, dtype=np.uint8)
         x_off = (target_w - new_w) // 2
         y_off = (target_h - new_h) // 2
         canvas[y_off : y_off + new_h, x_off : x_off + new_w] = resized
-        return canvas
+        return canvas, scale, x_off, y_off
 
     @staticmethod
     def draw_roi_preview(img_rgb: np.ndarray, t: int, b: int, l: int, r: int) -> np.ndarray:
@@ -199,42 +201,86 @@ class UIUtils:
             dark = (preview * 0.45).astype(np.uint8)
             dark[y1:y2, x1:x2] = preview[y1:y2, x1:x2]
             preview = dark
-            thickness = max(3, int(max(h, w) / 250))
-            cv2.rectangle(preview, (x1, y1), (x2, y2), (0, 255, 0), thickness)
-        return preview
+        hi_canvas, scale, x_off, y_off = UIUtils.fit_display_image(preview)
+        if y1 < y2 and x1 < x2:
+            dx1, dy1 = int(x1 * scale) + x_off, int(y1 * scale) + y_off
+            dx2, dy2 = int(x2 * scale) + x_off, int(y2 * scale) + y_off
+            cv2.rectangle(hi_canvas, (dx1, dy1), (dx2, dy2), (0, 220, 0), 4)
+        return hi_canvas
 
     @staticmethod
-    def _get_size_style(length_cm: float) -> Tuple[str, Tuple[int, int, int]]:
+    def _get_size_style(length_cm: float) -> Tuple[str, Tuple[int, int, int], Tuple[int, int, int]]:
         if length_cm <= 10.0:
-            return "Small", AppConfig.COLORS["BOX_SMALL"]
+            return "Small", AppConfig.COLORS["BOX_SMALL"], (0, 0, 0)
         elif length_cm <= 15.0:
-            return "Medium", AppConfig.COLORS["BOX_MEDIUM"]
+            return "Medium", AppConfig.COLORS["BOX_MEDIUM"], (0, 0, 0)
         else:
-            return "Large", AppConfig.COLORS["BOX_LARGE"]
+            return "Large", AppConfig.COLORS["BOX_LARGE"], (255, 255, 255)
 
     @staticmethod
-    def draw_detections(canvas: np.ndarray, dets: List[Dict], pixel_per_cm: float):
-        h = canvas.shape[0]
-        thickness = max(2, int(h / 600))
-        font_scale = max(0.6, h / 1200)
+    def draw_detections_hires(
+        canvas_bgr: np.ndarray,
+        dets: List[Dict],
+        pixel_per_cm: float,
+        roi: Tuple[int, int, int, int],
+    ) -> np.ndarray:
+        """高精細キャンバス(1280x960)に画像を配置してから枠・文字を描画する"""
+        hi_bgr, scale, x_off, y_off = UIUtils.fit_display_image(canvas_bgr)
+
+        # ROI白枠を高精細描画
+        ry1, ry2, rx1, rx2 = roi
+        cv2.rectangle(
+            hi_bgr,
+            (int(rx1 * scale) + x_off, int(ry1 * scale) + y_off),
+            (int(rx2 * scale) + x_off, int(ry2 * scale) + y_off),
+            (255, 255, 255),
+            3,
+        )
+
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        font_scale = 0.85
+        text_thick = 2
+        box_thick = 4
         fruit_idx = 1
 
         for d in dets:
             x, y, bw, bh = d["box"]
             if d["label"] == "eggplant":
                 length_cm = max(bw, bh) / pixel_per_cm
-                size_tag, color = UIUtils._get_size_style(length_cm)
+                size_tag, color, text_color = UIUtils._get_size_style(length_cm)
                 label_txt = f"{size_tag} #{fruit_idx} ({length_cm:.1f}cm)"
                 fruit_idx += 1
             else:
                 color = AppConfig.CLASS_COLORS[d["class_id"]]
+                text_color = (0, 0, 0)
                 label_txt = d["label"].upper()
 
-            cv2.rectangle(canvas, (x, y), (x + bw, y + bh), color, thickness * 2)
-            (_, th), _ = cv2.getTextSize(label_txt, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness)
-            text_y = max(th + 8, y - 6)
-            cv2.putText(canvas, label_txt, (x, text_y), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (0, 0, 0), thickness + 2, cv2.LINE_AA)
-            cv2.putText(canvas, label_txt, (x, text_y), cv2.FONT_HERSHEY_SIMPLEX, font_scale, color, thickness, cv2.LINE_AA)
+            dx = int(x * scale) + x_off
+            dy = int(y * scale) + y_off
+            dbw = max(1, int(bw * scale))
+            dbh = max(1, int(bh * scale))
+
+            cv2.rectangle(hi_bgr, (dx, dy), (dx + dbw, dy + dbh), color, box_thick)
+
+            (tw, th), baseline = cv2.getTextSize(label_txt, font, font_scale, text_thick)
+            pad = 6
+            tag_top = max(0, dy - th - pad * 2)
+            tag_bottom = tag_top + th + pad * 2
+            tag_right = min(AppConfig.RENDER_WIDTH, dx + tw + pad * 2)
+
+            cv2.rectangle(hi_bgr, (dx, tag_top), (tag_right, tag_bottom), color, -1)
+            cv2.putText(
+                hi_bgr,
+                label_txt,
+                (dx + pad, tag_bottom - pad - baseline // 2),
+                font,
+                font_scale,
+                text_color,
+                text_thick,
+                cv2.LINE_AA,
+            )
+
+        return hi_bgr
 
     @staticmethod
     def create_radar_chart(leaf: float, flow: int, fruit: int, variety: str) -> np.ndarray:
@@ -249,9 +295,11 @@ class UIUtils:
         o_min = v_set["min"] + [v_set["min"][0]]
         o_max = v_set["max"] + [v_set["max"][0]]
 
-        ax.fill(angles, o_max, color="lightgreen", alpha=0.3, label="適正範囲")
+        ax.fill(angles, o_max, color="#D8B4FE", alpha=0.45, label="適正範囲")
         ax.fill(angles, o_min, color="white", alpha=1.0)
-        ax.plot(angles, data, color="darkgreen", linewidth=3, marker="o", markersize=8, label="現在の状態")
+        ax.plot(angles, data, color="#6B21A8", linewidth=3, marker="o", markersize=8, label="現在の状態")
+        ax.grid(color="#E9D5FF", linestyle="--", linewidth=1)
+        ax.spines["polar"].set_color("#C084FC")
         ax.legend(loc="lower right", bbox_to_anchor=(1.3, -0.1), fontsize="large")
         ax.set_theta_offset(np.pi / 2)
         ax.set_theta_direction(-1)
@@ -331,14 +379,14 @@ def process_analysis(
             0,
         ),
     )
-    cv2.rectangle(canvas, (x1, y1), (x2, y2), (255, 255, 255), 2)
-    UIUtils.draw_detections(canvas, dets, px_cm)
+
+    hi_bgr = UIUtils.draw_detections_hires(canvas, dets, px_cm, roi)
 
     leaf_pct = (cv2.countNonZero(leaf_mask) / leaf_mask.size) * 100
     flowers = sum(1 for d in dets if d["class_id"] == 1)
     fruits = sum(1 for d in dets if d["class_id"] == 0)
 
-    res_img = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB)
+    res_img = cv2.cvtColor(hi_bgr, cv2.COLOR_BGR2RGB)
     res_chart = UIUtils.create_radar_chart(leaf_pct, flowers, fruits, variety)
 
     v_set = AppConfig.VARIETY_SETTINGS.get(variety, {"min": [0, 0, 0], "max": [100, 100, 100]})
@@ -438,7 +486,7 @@ with col_in:
         else:
             roi_preview = UIUtils.draw_roi_preview(img_source, sl_t, sl_b, sl_l, sl_r)
             preview_slot.image(
-                UIUtils.fit_display_image(roi_preview),
+                roi_preview,
                 caption="入力画像プレビュー（緑枠が解析範囲）",
                 width=AppConfig.DISPLAY_WIDTH,
             )
@@ -477,7 +525,7 @@ with col_out:
     if "anal_result" in st.session_state:
         res_img, res_chart, summary, csv_bytes = st.session_state["anal_result"]
         st.image(
-            UIUtils.fit_display_image(res_img),
+            res_img,
             caption="解析結果（緑:10cm以下 / 黄:10〜15cm / 赤:15cm超）",
             width=AppConfig.DISPLAY_WIDTH,
         )
