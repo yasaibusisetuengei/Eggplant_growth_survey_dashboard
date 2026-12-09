@@ -1,0 +1,10 @@
+streamlit
+torch
+transformers
+opencv-python-headless
+numpy
+pandas
+pillow
+matplotlib
+matplotlib-fontja
+ai-edge-litert
