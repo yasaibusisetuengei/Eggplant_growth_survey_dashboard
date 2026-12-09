@@ -260,7 +260,7 @@ def process_analysis(
     y1, y2 = int(h * t / 100), int(h * b / 100)
     x1, x2 = int(w * l / 100), int(w * r / 100)
     if y1 >= y2 or x1 >= x2:
-        raise ValueError("切り取り範囲（上下・左右）の最小値が最大値以上になっています。")
+        raise ValueError("切り取り範囲（上下・左右）を正しく設定してください。")
 
     roi = (y1, y2, x1, x2)
     depth = engine.get_depth(img)
@@ -370,15 +370,16 @@ with col_in:
     elif selected_sample is not None:
         img_source = np.array(Image.open(selected_sample).convert("RGB"))
 
-    # 入力画像のプレビュー表示領域（スライダーの上）
+    # 入力画像のプレビュー表示領域（切り取りスライダーの上）
     preview_slot = st.empty()
 
-    with st.expander("🌱 草勢解析パラメータ設定（切り取り範囲・HSV等）", expanded=(img_source is not None)):
-        s = AppConfig.DEFAULT_SETTINGS
-        sl_t = st.slider("上切り取り範囲%", 0, 100, s["roi"][0])
-        sl_b = st.slider("下切り取り範囲%", 0, 100, s["roi"][1])
-        sl_l = st.slider("左切り取り範囲%", 0, 100, s["roi"][2])
-        sl_r = st.slider("右切り取り範囲%", 0, 100, s["roi"][3])
+    # 上下・左右それぞれ1本のレンジスライダーで調節
+    s = AppConfig.DEFAULT_SETTINGS
+    sl_t, sl_b = st.slider("上下切り取り範囲 (%)", 0, 100, (s["roi"][0], s["roi"][1]))
+    sl_l, sl_r = st.slider("左右切り取り範囲 (%)", 0, 100, (s["roi"][2], s["roi"][3]))
+
+    # 切り取り範囲以外は詳細設定アコーディオン（デフォルトで閉じる）
+    with st.expander("⚙ 詳細設定（深度・HSV・過去CSV）", expanded=False):
         sl_dt = st.slider("深度しきい値", 0, 255, s["depth_thresh"])
         sl_h1 = st.slider("H min", 0, 179, s["hsv_min"][0])
         sl_h2 = st.slider("H max", 0, 179, s["hsv_max"][0])
@@ -390,7 +391,7 @@ with col_in:
 
     if img_source is not None:
         if sl_t >= sl_b or sl_l >= sl_r:
-            preview_slot.warning("切り取り範囲は「上 < 下」「左 < 右」になるように設定してください。")
+            preview_slot.warning("切り取り範囲は上下・左右それぞれ幅を持たせて設定してください。")
         else:
             roi_preview = UIUtils.draw_roi_preview(img_source, sl_t, sl_b, sl_l, sl_r)
             preview_slot.image(
@@ -441,4 +442,4 @@ with col_out:
             mime="text/csv",
         )
     else:
-        st.info("左側で画像をアップロードして切り取り範囲を設定し、「🚀 解析実行」を押してください。")
+        st.info("左側で画像を選択し、切り取り範囲を設定して「🚀 解析実行」を押してください。")
