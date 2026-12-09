@@ -1,632 +1,645 @@
-import io
 import logging
 import re
-import datetime
 from dataclasses import dataclass
-from datetime import timezone, timedelta
+from datetime import datetime
 from pathlib import Path
-from typing import Tuple, List, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
-import numpy as np
-import torch
 import matplotlib.pyplot as plt
-import streamlit as st
+import numpy as np
 import pandas as pd
-from PIL import Image, UnidentifiedImageError
-from transformers import pipeline
+import streamlit as st
+import torch
+from PIL import Image, ImageOps
+from transformers import AutoImageProcessor, AutoModelForDepthEstimation
 from ultralytics import YOLO
 
 try:
     import matplotlib_fontja  # noqa: F401
 except ImportError:
-    try:
-        import japanize_matplotlib  # noqa: F401
-    except ImportError:
-        plt.rcParams["font.sans-serif"] = ["DejaVu Sans"]
+    plt.rcParams["font.sans-serif"] = ["Noto Sans CJK JP", "IPAexGothic", "Yu Gothic", "sans-serif"]
 
-# ==========================================
-# 0. ログ・画像上限・ページ設定
-# ==========================================
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
-
-# デコンプレッションボム（巨大展開画像によるメモリ枯渇）対策
-Image.MAX_IMAGE_PIXELS = 25_000_000
-
-st.set_page_config(
-    page_title="ナス栽培状況解析アプリデモ",
-    page_icon="🍆",
-    layout="wide",
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
-
-
-# ==========================================
-# 1. 設定・データ構造
-# ==========================================
-class UserInputError(ValueError):
-    """ユーザーに表示してよい安全な入力エラー"""
-
-
-class AppConfig:
-    BASE_DIR = Path(__file__).resolve().parent
-    PROJECT_DIR = "Eggplant_growth_survey_dashboard"
-    DEPTH_MODEL_ID = "depth-anything/Depth-Anything-V2-Small-hf"
-    YOLO_MODEL_PATH = "model/eggplant_model_20261209.onnx"
-    DEVICE = 0 if torch.cuda.is_available() else -1
-
-    CONF_THRESHOLD = 0.25
-    NMS_THRESHOLD = 0.45
-
-    MAX_IMAGE_BYTES = 15 * 1024 * 1024  # 15 MB
-    MAX_CSV_BYTES = 5 * 1024 * 1024     # 5 MB
-    MAX_CSV_ROWS = 10_000
-    MAX_FIELD_NAME_LEN = 50
-    EXPECTED_CSV_COLS = ("日時", "圃場名", "葉面積(%)", "花", "実")
-
-    RENDER_WIDTH = 1280
-    RENDER_HEIGHT = 960
-
-    MASK_BLUE_BGR = (255, 100, 0)
-    OVERLAY_ALPHA = 0.5
-    BOX_FLOWER_BGR = (0, 255, 255)
-    SIZE_STYLES = (
-        (10.0, "Small", (0, 220, 0), (0, 0, 0)),
-        (15.0, "Medium", (0, 200, 255), (0, 0, 0)),
-        (float("inf"), "Large", (0, 0, 255), (255, 255, 255)),
-    )
-
-    CLASSES = ("eggplant", "flower")
-    OPTIMAL_RANGE = {"min": (20, 10, 20), "max": (95, 90, 60)}
-
-    DEFAULT_ROI = (10, 90, 10, 90)
-    DEFAULT_DEPTH_THRESH = 200
-    DEFAULT_HSV_MIN = (30, 10, 0)
-    DEFAULT_HSV_MAX = (90, 255, 255)
-    DEFAULT_PIXEL_PER_CM = 25.0
-
-    SAMPLE_IMAGES = (
-        f"{PROJECT_DIR}/sample/eggplant_1.jpg",
-        f"{PROJECT_DIR}/sample/eggplant_2.jpg",
-    )
+logger = logging.getLogger("eggplant_survey_app")
 
 
 @dataclass(frozen=True)
-class AnalysisParams:
-    field_name: str
-    roi_top: int
-    roi_bottom: int
-    roi_left: int
-    roi_right: int
-    depth_thresh: int
-    hsv_min: Tuple[int, int, int]
-    hsv_max: Tuple[int, int, int]
-    pixel_per_cm: float
+class AppConfig:
+    APP_TITLE: str = "ナス栽培状況解析アプリデモ"
+    APP_ICON: str = "🍆"
+    BASE_DIR: Path = Path(__file__).resolve().parent
+
+    YOLO_MODEL_REL_PATH: str = "model/eggplant_model_20261209.onnx"
+    DEPTH_MODEL_ID: str = "depth-anything/Depth-Anything-V2-Small-hf"
+    SAMPLE_IMAGES: Dict[str, str] = None  # type: ignore[assignment]
+
+    # 出力キャンバス解像度（4:3固定）
+    CANVAS_WIDTH: int = 1280
+    CANVAS_HEIGHT: int = 960
+
+    # 適正範囲（筑陽・ハウス栽培ベース: 葉面積率%, 花数*10, 果実数*10）
+    OPTIMAL_MIN: Tuple[float, float, float] = (20.0, 10.0, 20.0)
+    OPTIMAL_MAX: Tuple[float, float, float] = (95.0, 90.0, 60.0)
+
+    # 果実サイズ閾値 (cm)
+    SMALL_MAX_CM: float = 10.0
+    MEDIUM_MAX_CM: float = 15.0
+
+    # セキュリティ制限値
+    MAX_IMAGE_BYTES: int = 15 * 1024 * 1024  # 15 MB
+    MAX_IMAGE_PIXELS: int = 25_000_000       # 2500万画素
+    MAX_CSV_BYTES: int = 5 * 1024 * 1024     # 5 MB
+    MAX_CSV_ROWS: int = 10_000
+    ALLOWED_IMAGE_EXTS: Tuple[str, ...] = (".jpg", ".jpeg", ".png", ".webp")
+    REQUIRED_CSV_COLUMNS: Tuple[str, ...] = ("日時", "葉面積率(%)", "花数", "果実数")
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "SAMPLE_IMAGES",
+            {
+                "サンプル1 (eggplant_1.jpg)": "Eggplant_growth_survey_dashboard/sample/eggplant_1.jpg",
+                "サンプル2 (eggplant_2.jpg)": "Eggplant_growth_survey_dashboard/sample/eggplant_2.jpg",
+            },
+        )
 
 
-@dataclass
-class AnalysisResult:
-    result_image: np.ndarray
-    radar_chart: np.ndarray
-    summary: str
-    csv_bytes: bytes
+CONFIG = AppConfig()
 
 
-# ==========================================
-# 2. セキュリティ・入力検証ユーティリティ
-# ==========================================
 class SecurityUtils:
-    _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
-    _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+    """入力検証・パス検証・CSVインジェクション対策を担うユーティリティ"""
 
-    @staticmethod
-    def resolve_safe_path(raw_path: str) -> Optional[Path]:
-        """BASE_DIR 配下の通常ファイルのみを許可（パストラバーサル・外部リンク防止）"""
-        base = AppConfig.BASE_DIR.resolve()
-        candidates = [
-            base / raw_path,
-            base / raw_path.removeprefix(f"{AppConfig.PROJECT_DIR}/"),
-            base / AppConfig.PROJECT_DIR / raw_path,
-        ]
-        for candidate in candidates:
-            try:
-                resolved = candidate.resolve(strict=True)
-                if resolved.is_relative_to(base) and resolved.is_file():
-                    return resolved
-            except OSError:
-                continue
-        return None
+    _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+    _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 
     @classmethod
-    def sanitize_text(cls, value: str, max_len: int = AppConfig.MAX_FIELD_NAME_LEN) -> str:
-        cleaned = cls._CONTROL_CHARS_RE.sub("", value or "").strip()
+    def sanitize_text(cls, value: str, max_len: int = 100) -> str:
+        cleaned = cls._CONTROL_CHARS_RE.sub("", str(value)).strip()
         return cleaned[:max_len]
 
     @classmethod
-    def sanitize_csv_cell(cls, value: object) -> str:
-        text = cls.sanitize_text(str(value), max_len=100)
-        if text.startswith(cls._FORMULA_PREFIXES):
-            return "'" + text
-        return text
-
-    @staticmethod
-    def load_validated_image(uploaded_file) -> np.ndarray:
-        raw_bytes = uploaded_file.getvalue()
-        if len(raw_bytes) > AppConfig.MAX_IMAGE_BYTES:
-            raise UserInputError("画像ファイルサイズが大きすぎます（上限 15MB）。")
-        try:
-            with Image.open(io.BytesIO(raw_bytes)) as img:
-                w, h = img.size
-                if w * h > Image.MAX_IMAGE_PIXELS:
-                    raise UserInputError("画像の解像度が上限を超えています。")
-                return np.array(img.convert("RGB"))
-        except (UnidentifiedImageError, Image.DecompressionBombError, OSError) as e:
-            logger.warning("Invalid image upload: %s", e)
-            raise UserInputError("有効な画像ファイル（JPG / PNG / WebP）を指定してください。") from e
+    def sanitize_filename(cls, filename: str, max_len: int = 120) -> str:
+        base = Path(str(filename)).name
+        cleaned = cls._CONTROL_CHARS_RE.sub("", base).strip()
+        return cleaned[:max_len] if cleaned else "unknown_image"
 
     @classmethod
-    def load_validated_csv(cls, csv_file) -> pd.DataFrame:
-        raw_bytes = csv_file.getvalue()
-        if len(raw_bytes) > AppConfig.MAX_CSV_BYTES:
-            raise UserInputError("CSV ファイルサイズが大きすぎます（上限 5MB）。")
+    def sanitize_csv_cell(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            cleaned = cls._CONTROL_CHARS_RE.sub(" ", value)
+            if cleaned.startswith(cls._CSV_FORMULA_PREFIXES):
+                return "'" + cleaned
+            return cleaned
+        return value
+
+    @classmethod
+    def sanitize_dataframe_for_csv(cls, df: pd.DataFrame) -> pd.DataFrame:
+        safe_df = df.copy()
+        for col in safe_df.select_dtypes(include=["object", "string"]).columns:
+            safe_df[col] = safe_df[col].apply(cls.sanitize_csv_cell)
+        return safe_df
+
+    @staticmethod
+    def safe_resolve_path(base_dir: Path, rel_path: str) -> Path:
+        base_resolved = base_dir.resolve()
+        candidate = base_resolved / rel_path
+        if candidate.is_symlink():
+            raise PermissionError("シンボリックリンクの読み込みは許可されていません。")
+        resolved = candidate.resolve()
         try:
-            df = pd.read_csv(io.BytesIO(raw_bytes), nrows=AppConfig.MAX_CSV_ROWS)
-        except Exception as e:
-            logger.warning("Invalid CSV upload: %s", e)
-            raise UserInputError("CSV ファイルの読み込みに失敗しました。形式を確認してください。") from e
+            resolved.relative_to(base_resolved)
+        except ValueError as exc:
+            raise PermissionError("基準ディレクトリ外のパスへのアクセスは禁止されています。") from exc
+        return resolved
 
-        missing = [col for col in AppConfig.EXPECTED_CSV_COLS if col not in df.columns]
-        if missing:
-            raise UserInputError(f"CSV の列形式が不正です（不足列: {', '.join(missing)}）。")
+    @classmethod
+    def validate_and_load_image(cls, uploaded_file: Any) -> Tuple[Image.Image, str]:
+        filename = cls.sanitize_filename(getattr(uploaded_file, "name", "uploaded_image.jpg"))
+        ext = Path(filename).suffix.lower()
+        if ext not in CONFIG.ALLOWED_IMAGE_EXTS:
+            raise ValueError(f"対応していない画像形式です（対応形式: {', '.join(CONFIG.ALLOWED_IMAGE_EXTS)}）。")
 
-        df = df[list(AppConfig.EXPECTED_CSV_COLS)].copy()
-        df["圃場名"] = df["圃場名"].map(cls.sanitize_csv_cell)
+        raw_bytes = uploaded_file.getvalue()
+        if len(raw_bytes) > CONFIG.MAX_IMAGE_BYTES:
+            raise ValueError("画像ファイルサイズが上限（15MB）を超えています。")
+
+        Image.MAX_IMAGE_PIXELS = CONFIG.MAX_IMAGE_PIXELS
+        img = Image.open(uploaded_file)
+        img = ImageOps.exif_transpose(img).convert("RGB")
+        if img.width * img.height > CONFIG.MAX_IMAGE_PIXELS:
+            raise ValueError("画像の解像度が上限を超えています。")
+        return img, filename
+
+    @classmethod
+    def validate_and_load_csv(cls, uploaded_csv: Any) -> pd.DataFrame:
+        raw_bytes = uploaded_csv.getvalue()
+        if len(raw_bytes) > CONFIG.MAX_CSV_BYTES:
+            raise ValueError("CSVファイルサイズが上限（5MB）を超えています。")
+
+        df = pd.read_csv(uploaded_csv, nrows=CONFIG.MAX_CSV_ROWS + 1)
+        if len(df) > CONFIG.MAX_CSV_ROWS:
+            raise ValueError(f"CSVの行数が上限（{CONFIG.MAX_CSV_ROWS}行）を超えています。")
+
+        missing_cols = [c for c in CONFIG.REQUIRED_CSV_COLUMNS if c not in df.columns]
+        if missing_cols:
+            raise ValueError(f"CSVに必要な列が不足しています: {', '.join(missing_cols)}")
         return df
 
 
-# ==========================================
-# 3. 推論エンジン
-# ==========================================
 class InferenceEngine:
-    def __init__(self):
-        self.depth_pipe = pipeline(
-            "depth-estimation",
-            model=AppConfig.DEPTH_MODEL_ID,
-            device=AppConfig.DEVICE,
-        )
-        self.detector: Optional[YOLO] = None
-        self.active_detector = False
-        self.detector_status_msg = ""
-        self._init_detector()
-
-    def _init_detector(self) -> None:
-        try:
-            model_path = SecurityUtils.resolve_safe_path(AppConfig.YOLO_MODEL_PATH)
-            if model_path is None:
-                raise FileNotFoundError("ONNX model file not found in safe directory.")
-            self._validate_onnx_file(model_path)
-            self.detector = YOLO(str(model_path), task="detect")
-            self.active_detector = True
-        except Exception as e:
-            logger.exception("Detector initialization failed")
-            self.detector_status_msg = "検出モデルを読み込めませんでした。管理者にお問い合わせください。"
-            if isinstance(e, ValueError):
-                self.detector_status_msg = str(e)
+    """YOLOおよびDepth Anything V2モデルの検証・ロード・推論を担当"""
 
     @staticmethod
-    def _validate_onnx_file(path: Path) -> None:
-        size = path.stat().st_size
+    def _validate_onnx_file(model_path: Path) -> None:
+        if not model_path.exists():
+            raise FileNotFoundError(f"モデルファイルが見つかりません: {model_path.name}")
+        size = model_path.stat().st_size
         if size == 0:
-            raise ValueError("検出モデルファイルが空です。")
-        with path.open("rb") as f:
-            if b"git-lfs" in f.read(64):
-                raise ValueError("検出モデルファイルが Git LFS ポインタのままです。実体ファイルを配置してください。")
-
-    def get_depth(self, img_rgb: np.ndarray) -> np.ndarray:
-        h, w = img_rgb.shape[:2]
-        with torch.no_grad():
-            pred = self.depth_pipe(Image.fromarray(img_rgb))["predicted_depth"]
-        raw = pred.squeeze().detach().cpu().numpy() if isinstance(pred, torch.Tensor) else np.squeeze(np.array(pred))
-        norm = cv2.normalize(raw, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
-        return cv2.resize(norm, (w, h), interpolation=cv2.INTER_LANCZOS4)
-
-    def detect_objects(self, img_rgb: np.ndarray, roi: Tuple[int, int, int, int]) -> List[Dict]:
-        if not self.active_detector or self.detector is None:
-            return []
-        ry1, ry2, rx1, rx2 = roi
-        predictions = self.detector.predict(
-            source=Image.fromarray(img_rgb),
-            conf=AppConfig.CONF_THRESHOLD,
-            iou=AppConfig.NMS_THRESHOLD,
-            device="cpu",
-            verbose=False,
-        )
-
-        detections: List[Dict] = []
-        for result in predictions:
-            for box in result.boxes:
-                cls_id = int(box.cls)
-                label = AppConfig.CLASSES[cls_id] if cls_id < len(AppConfig.CLASSES) else "eggplant"
-                x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
-                bw, bh = x2 - x1, y2 - y1
-                xc, yc = x1 + bw // 2, y1 + bh // 2
-                if rx1 <= xc <= rx2 and ry1 <= yc <= ry2:
-                    detections.append({"box": [x1, y1, bw, bh], "class_id": cls_id, "label": label})
-        return detections
-
-
-@st.cache_resource
-def load_engine() -> InferenceEngine:
-    return InferenceEngine()
-
-
-# ==========================================
-# 4. 画像・グラフ描画
-# ==========================================
-class VisualRenderer:
-    @staticmethod
-    def fit_to_canvas(
-        img: np.ndarray,
-        target_w: int = AppConfig.RENDER_WIDTH,
-        target_h: int = AppConfig.RENDER_HEIGHT,
-    ) -> Tuple[np.ndarray, float, int, int]:
-        h, w = img.shape[:2]
-        scale = min(target_w / w, target_h / h)
-        new_w, new_h = max(1, int(w * scale)), max(1, int(h * scale))
-        resized = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_AREA)
-        canvas = np.full((target_h, target_w, 3), 240, dtype=np.uint8)
-        x_off = (target_w - new_w) // 2
-        y_off = (target_h - new_h) // 2
-        canvas[y_off : y_off + new_h, x_off : x_off + new_w] = resized
-        return canvas, scale, x_off, y_off
-
-    @staticmethod
-    def render_roi_preview(img_rgb: np.ndarray, t: int, b: int, l: int, r: int) -> np.ndarray:
-        h, w = img_rgb.shape[:2]
-        y1, y2 = int(h * t / 100), int(h * b / 100)
-        x1, x2 = int(w * l / 100), int(w * r / 100)
-
-        preview = img_rgb.copy()
-        if y1 < y2 and x1 < x2:
-            dimmed = (preview * 0.45).astype(np.uint8)
-            dimmed[y1:y2, x1:x2] = preview[y1:y2, x1:x2]
-            preview = dimmed
-
-        hi_canvas, scale, x_off, y_off = VisualRenderer.fit_to_canvas(preview)
-        if y1 < y2 and x1 < x2:
-            cv2.rectangle(
-                hi_canvas,
-                (int(x1 * scale) + x_off, int(y1 * scale) + y_off),
-                (int(x2 * scale) + x_off, int(y2 * scale) + y_off),
-                (0, 220, 0),
-                4,
+            raise ValueError(f"モデルファイルが空です: {model_path.name}")
+        with open(model_path, "rb") as f:
+            header = f.read(128)
+        if b"git-lfs" in header:
+            raise ValueError(
+                f"{model_path.name} は Git LFS ポインタファイルです。実際のONNXモデルをアップロードしてください。"
             )
-        return hi_canvas
 
     @staticmethod
-    def _style_for_size(length_cm: float) -> Tuple[str, Tuple[int, int, int], Tuple[int, int, int]]:
-        for limit, tag, box_color, text_color in AppConfig.SIZE_STYLES:
-            if length_cm <= limit:
-                return tag, box_color, text_color
-        return "Large", (0, 0, 255), (255, 255, 255)
+    @st.cache_resource(show_spinner="AIモデルを読み込んでいます...")
+    def load_models() -> Tuple[YOLO, AutoImageProcessor, AutoModelForDepthEstimation]:
+        onnx_path = SecurityUtils.safe_resolve_path(CONFIG.BASE_DIR, CONFIG.YOLO_MODEL_REL_PATH)
+        InferenceEngine._validate_onnx_file(onnx_path)
+        yolo_model = YOLO(str(onnx_path), task="detect")
+
+        processor = AutoImageProcessor.from_pretrained(CONFIG.DEPTH_MODEL_ID)
+        depth_model = AutoModelForDepthEstimation.from_pretrained(CONFIG.DEPTH_MODEL_ID)
+        depth_model.eval()
+        return yolo_model, processor, depth_model
 
     @staticmethod
-    def render_detections(
-        canvas_bgr: np.ndarray,
-        dets: List[Dict],
-        pixel_per_cm: float,
-        roi: Tuple[int, int, int, int],
+    def estimate_normalized_depth(
+        image_rgb: np.ndarray,
+        processor: AutoImageProcessor,
+        depth_model: AutoModelForDepthEstimation,
     ) -> np.ndarray:
-        hi_bgr, scale, x_off, y_off = VisualRenderer.fit_to_canvas(canvas_bgr)
-        ry1, ry2, rx1, rx2 = roi
-        cv2.rectangle(
-            hi_bgr,
-            (int(rx1 * scale) + x_off, int(ry1 * scale) + y_off),
-            (int(rx2 * scale) + x_off, int(ry2 * scale) + y_off),
-            (255, 255, 255),
-            3,
-        )
+        pil_img = Image.fromarray(image_rgb)
+        inputs = processor(images=pil_img, return_tensors="pt")
+        with torch.no_grad():
+            outputs = depth_model(**inputs)
+            predicted_depth = outputs.predicted_depth
 
-        font = cv2.FONT_HERSHEY_SIMPLEX
-        font_scale, text_thick, box_thick, pad = 0.85, 2, 4, 6
-        fruit_idx = 1
+        prediction = torch.nn.functional.interpolate(
+            predicted_depth.unsqueeze(1),
+            size=image_rgb.shape[:2],
+            mode="bicubic",
+            align_corners=False,
+        ).squeeze().cpu().numpy()
 
-        for d in dets:
-            x, y, bw, bh = d["box"]
-            if d["label"] == "eggplant":
-                length_cm = max(bw, bh) / pixel_per_cm
-                tag, color, text_color = VisualRenderer._style_for_size(length_cm)
-                label_txt = f"{tag} #{fruit_idx} ({length_cm:.1f}cm)"
-                fruit_idx += 1
+        d_min, d_max = float(prediction.min()), float(prediction.max())
+        if d_max - d_min < 1e-6:
+            return np.zeros_like(prediction, dtype=np.float32)
+        return ((prediction - d_min) / (d_max - d_min)).astype(np.float32)
+
+
+class VisualRenderer:
+    """ROIプレビュー・高精細検出画像・紫テーマレーダーチャート・推移グラフの描画を担当"""
+
+    @staticmethod
+    def render_roi_preview(
+        image_rgb: np.ndarray,
+        y_range: Tuple[int, int],
+        x_range: Tuple[int, int],
+    ) -> np.ndarray:
+        h, w = image_rgb.shape[:2]
+        y1 = int(h * y_range[0] / 100.0)
+        y2 = int(h * y_range[1] / 100.0)
+        x1 = int(w * x_range[0] / 100.0)
+        x2 = int(w * x_range[1] / 100.0)
+
+        overlay = (image_rgb * 0.35).astype(np.uint8)
+        overlay[y1:y2, x1:x2] = image_rgb[y1:y2, x1:x2]
+
+        thickness = max(2, min(h, w) // 180)
+        cv2.rectangle(overlay, (x1, y1), (x2, y2), (168, 85, 247), thickness)
+        return overlay
+
+    @staticmethod
+    def _classify_fruit_color_bgr(length_cm: float) -> Tuple[Tuple[int, int, int], str]:
+        if length_cm <= CONFIG.SMALL_MAX_CM:
+            return (0, 220, 0), "Small"
+        if length_cm <= CONFIG.MEDIUM_MAX_CM:
+            return (0, 200, 255), "Medium"
+        return (0, 0, 255), "Large"
+
+    @classmethod
+    def render_detection_canvas(
+        cls,
+        cropped_rgb: np.ndarray,
+        detections: List[Dict[str, Any]],
+    ) -> np.ndarray:
+        """1280x960固定キャンバスへ画像を配置し、枠・ラベルを高解像度で描画する"""
+        cw, ch = CONFIG.CANVAS_WIDTH, CONFIG.CANVAS_HEIGHT
+        src_h, src_w = cropped_rgb.shape[:2]
+
+        scale = min(cw / src_w, ch / src_h)
+        new_w = max(1, int(round(src_w * scale)))
+        new_h = max(1, int(round(src_h * scale)))
+        resized = cv2.resize(cropped_rgb, (new_w, new_h), interpolation=cv2.INTER_AREA)
+
+        canvas = np.full((ch, cw, 3), 24, dtype=np.uint8)
+        pad_x = (cw - new_w) // 2
+        pad_y = (ch - new_h) // 2
+        canvas[pad_y : pad_y + new_h, pad_x : pad_x + new_w] = resized
+
+        canvas_bgr = cv2.cvtColor(canvas, cv2.COLOR_RGB2BGR)
+
+        for det in detections:
+            x1 = int(round(det["x1"] * scale)) + pad_x
+            y1 = int(round(det["y1"] * scale)) + pad_y
+            x2 = int(round(det["x2"] * scale)) + pad_x
+            y2 = int(round(det["y2"] * scale)) + pad_y
+            cls_name = det["label"]
+
+            if cls_name == "eggplant":
+                length_cm = det["length_cm"]
+                color_bgr, rank = cls._classify_fruit_color_bgr(length_cm)
+                text = f"eggplant {length_cm:.1f}cm ({rank})"
             else:
-                color = AppConfig.BOX_FLOWER_BGR
-                text_color = (0, 0, 0)
-                label_txt = d["label"].upper()
+                color_bgr = (255, 160, 220)
+                text = f"{cls_name} {det['conf']:.2f}"
 
-            dx, dy = int(x * scale) + x_off, int(y * scale) + y_off
-            dbw, dbh = max(1, int(bw * scale)), max(1, int(bh * scale))
-            cv2.rectangle(hi_bgr, (dx, dy), (dx + dbw, dy + dbh), color, box_thick)
+            cv2.rectangle(canvas_bgr, (x1, y1), (x2, y2), color_bgr, 3)
 
-            (tw, th), baseline = cv2.getTextSize(label_txt, font, font_scale, text_thick)
-            tag_top = max(0, dy - th - pad * 2)
-            tag_bottom = tag_top + th + pad * 2
-            tag_right = min(AppConfig.RENDER_WIDTH, dx + tw + pad * 2)
-            cv2.rectangle(hi_bgr, (dx, tag_top), (tag_right, tag_bottom), color, -1)
+            font = cv2.FONT_HERSHEY_SIMPLEX
+            font_scale = 0.72
+            thickness = 2
+            (tw, th), baseline = cv2.getTextSize(text, font, font_scale, thickness)
+            label_y1 = max(0, y1 - th - baseline - 8)
+            label_y2 = label_y1 + th + baseline + 8
+            label_x2 = min(cw, x1 + tw + 10)
+
+            cv2.rectangle(canvas_bgr, (x1, label_y1), (label_x2, label_y2), color_bgr, -1)
             cv2.putText(
-                hi_bgr,
-                label_txt,
-                (dx + pad, tag_bottom - pad - baseline // 2),
+                canvas_bgr,
+                text,
+                (x1 + 5, label_y2 - baseline - 4),
                 font,
                 font_scale,
-                text_color,
-                text_thick,
+                (0, 0, 0),
+                thickness,
                 cv2.LINE_AA,
             )
 
-        return cv2.cvtColor(hi_bgr, cv2.COLOR_BGR2RGB)
+        return cv2.cvtColor(canvas_bgr, cv2.COLOR_BGR2RGB)
 
     @staticmethod
-    def render_radar_chart(leaf: float, flow: int, fruit: int) -> np.ndarray:
-        labels = ["葉面積(%)", "花数(×10個)", "実数(×10個)"]
-        data = [leaf, min(flow * 10, 100), min(fruit * 10, 100)]
-        angles = np.linspace(0, 2 * np.pi, 3, endpoint=False).tolist()
-        data += data[:1]
+    def render_radar_chart(leaf_pct: float, flower_count: int, fruit_count: int) -> plt.Figure:
+        categories = ["葉面積率 (%)", "花数 (×10)", "果実数 (×10)"]
+        values = [leaf_pct, flower_count * 10.0, fruit_count * 10.0]
+        opt_min = list(CONFIG.OPTIMAL_MIN)
+        opt_max = list(CONFIG.OPTIMAL_MAX)
+
+        angles = np.linspace(0, 2 * np.pi, len(categories), endpoint=False).tolist()
         angles += angles[:1]
+        values_plot = values + values[:1]
+        min_plot = opt_min + opt_min[:1]
+        max_plot = opt_max + opt_max[:1]
 
-        opt = AppConfig.OPTIMAL_RANGE
-        o_min = list(opt["min"]) + [opt["min"][0]]
-        o_max = list(opt["max"]) + [opt["max"][0]]
+        fig, ax = plt.subplots(figsize=(5.2, 5.2), subplot_kw={"polar": True})
+        fig.patch.set_facecolor("#FAF5FF")
+        ax.set_facecolor("#FAF5FF")
 
-        fig, ax = plt.subplots(figsize=(6, 6), subplot_kw={"polar": True})
-        ax.fill(angles, o_max, color="#D8B4FE", alpha=0.45, label="適正範囲")
-        ax.fill(angles, o_min, color="white", alpha=1.0)
-        ax.plot(angles, data, color="#6B21A8", linewidth=3, marker="o", markersize=8, label="現在の状態")
-        ax.grid(color="#E9D5FF", linestyle="--", linewidth=1)
-        ax.spines["polar"].set_color("#C084FC")
-        ax.legend(loc="lower right", bbox_to_anchor=(1.3, -0.1), fontsize="large")
-        ax.set_theta_offset(np.pi / 2)
-        ax.set_theta_direction(-1)
+        ax.plot(angles, max_plot, color="#C084FC", linewidth=1.2, linestyle="--", label="適正上限")
+        ax.plot(angles, min_plot, color="#A855F7", linewidth=1.2, linestyle="--", label="適正下限")
+        ax.fill_between(angles, min_plot, max_plot, color="#E9D5FF", alpha=0.35, label="適正範囲")
+
+        ax.plot(angles, values_plot, color="#6B21A8", linewidth=2.6, marker="o", label="現在値")
+        ax.fill(angles, values_plot, color="#D8B4FE", alpha=0.55)
+
         ax.set_xticks(angles[:-1])
-        ax.set_xticklabels(labels, fontsize=14)
-        ax.set_ylim(0, 100)
+        ax.set_xticklabels(categories, fontsize=10, color="#3B0764", fontweight="bold")
+        ax.set_ylim(0, 110)
+        ax.yaxis.grid(True, color="#E9D5FF", linestyle="-", linewidth=0.9)
+        ax.xaxis.grid(True, color="#E9D5FF", linestyle="-", linewidth=0.9)
+        ax.tick_params(axis="y", colors="#6B21A8", labelsize=8)
+        ax.spines["polar"].set_color("#C084FC")
 
-        buf = io.BytesIO()
-        plt.savefig(buf, format="png", bbox_inches="tight")
-        plt.close(fig)
-        buf.seek(0)
-        return np.array(Image.open(buf).convert("RGB"))
+        ax.set_title("生育ステータス", fontsize=13, fontweight="bold", color="#4C1D95", pad=16)
+        ax.legend(loc="upper right", bbox_to_anchor=(1.28, 1.12), fontsize=8, frameon=True)
+        fig.tight_layout()
+        return fig
+
+    @staticmethod
+    def render_trend_chart(df: pd.DataFrame) -> plt.Figure:
+        fig, ax = plt.subplots(figsize=(8.0, 3.6))
+        x_labels = df["日時"].astype(str).tolist()
+        ax.plot(x_labels, df["葉面積率(%)"], marker="o", color="#7E22CE", label="葉面積率(%)")
+        ax.plot(x_labels, df["果実数"] * 10, marker="s", color="#EC4899", label="果実数(×10)")
+        ax.plot(x_labels, df["花数"] * 10, marker="^", color="#A855F7", label="花数(×10)")
+        ax.set_title("時系列推移", fontsize=11, fontweight="bold", color="#3B0764")
+        ax.tick_params(axis="x", rotation=25, labelsize=8)
+        ax.grid(True, linestyle="--", alpha=0.4)
+        ax.legend(fontsize=8)
+        fig.tight_layout()
+        return fig
 
 
-# ==========================================
-# 5. 解析・レポート生成サービス
-# ==========================================
 class AnalysisService:
-    @staticmethod
-    def _evaluate_metric(
-        value: float,
-        min_val: float,
-        max_val: float,
-        name: str,
-        unit: str,
-        excess_action: str,
-        deficit_action: str,
-        is_int: bool = False,
-    ) -> str:
-        if value > max_val:
-            diff = int(value - max_val) if is_int else f"{value - max_val:.1f}"
-            return f"{name}が多すぎます。適正範囲まで{diff}{unit}{excess_action}"
-        if value < min_val:
-            return f"{name}が少ないです。{deficit_action}".rstrip()
-        return f"{name}は適正範囲内です。"
+    """切り抜き・深度マスク・HSV葉面積計算・YOLO検出・CSVレコード生成を統括"""
 
     @staticmethod
-    def _build_csv_bytes(field_name: str, leaf: float, flow: int, fruit: int, prev_csv_file) -> bytes:
-        jst = timezone(timedelta(hours=+9))
-        now = datetime.datetime.now(jst).strftime("%Y-%m-%d %H:%M:%S")
-        safe_field = SecurityUtils.sanitize_csv_cell(field_name)
-        new_row = pd.DataFrame({
-            "日時": [now],
-            "圃場名": [safe_field],
-            "葉面積(%)": [round(leaf, 2)],
-            "花": [flow],
-            "実": [fruit],
-        })
-        if prev_csv_file is not None:
-            prev_df = SecurityUtils.load_validated_csv(prev_csv_file)
-            df = pd.concat([prev_df, new_row], ignore_index=True)
+    def run_analysis(
+        image_rgb: np.ndarray,
+        image_name: str,
+        field_name: str,
+        y_range: Tuple[int, int],
+        x_range: Tuple[int, int],
+        depth_thresh: float,
+        hsv_min: Tuple[int, int, int],
+        hsv_max: Tuple[int, int, int],
+        px_per_cm: float,
+    ) -> Dict[str, Any]:
+        yolo_model, processor, depth_model = InferenceEngine.load_models()
+
+        h, w = image_rgb.shape[:2]
+        y1, y2 = int(h * y_range[0] / 100.0), int(h * y_range[1] / 100.0)
+        x1, x2 = int(w * x_range[0] / 100.0), int(w * x_range[1] / 100.0)
+        if y2 <= y1 or x2 <= x1:
+            raise ValueError("切り取り範囲が不正です。開始位置が終了位置より小さくなるように調整してください。")
+
+        cropped_rgb = image_rgb[y1:y2, x1:x2]
+
+        # 深度推定と手前マスク
+        depth_map = InferenceEngine.estimate_normalized_depth(cropped_rgb, processor, depth_model)
+        fg_mask = depth_map >= depth_thresh
+
+        # HSVによる葉面積率計算
+        hsv_img = cv2.cvtColor(cropped_rgb, cv2.COLOR_RGB2HSV)
+        leaf_mask = cv2.inRange(hsv_img, np.array(hsv_min, dtype=np.uint8), np.array(hsv_max, dtype=np.uint8)) > 0
+        valid_pixels = int(np.sum(fg_mask))
+        leaf_pixels = int(np.sum(leaf_mask & fg_mask))
+        leaf_pct = (leaf_pixels / valid_pixels * 100.0) if valid_pixels > 0 else 0.0
+
+        # YOLO推論
+        results = yolo_model.predict(source=cropped_rgb, device="cpu", verbose=False)
+        names = yolo_model.names
+
+        detections: List[Dict[str, Any]] = []
+        fruit_lengths: List[float] = []
+        flower_count = 0
+        small_cnt = medium_cnt = large_cnt = 0
+
+        if results and len(results[0].boxes) > 0:
+            for box in results[0].boxes:
+                bx1, by1, bx2, by2 = box.xyxy[0].cpu().numpy().tolist()
+                cls_id = int(box.cls[0].item())
+                conf = float(box.conf[0].item())
+                label = str(names.get(cls_id, cls_id))
+
+                cx = min(max(int((bx1 + bx2) / 2), 0), cropped_rgb.shape[1] - 1)
+                cy = min(max(int((by1 + by2) / 2), 0), cropped_rgb.shape[0] - 1)
+                if depth_map[cy, cx] < depth_thresh:
+                    continue
+
+                if label == "eggplant":
+                    pixel_len = max(bx2 - bx1, by2 - by1)
+                    length_cm = pixel_len / max(px_per_cm, 1e-3)
+                    fruit_lengths.append(length_cm)
+                    if length_cm <= CONFIG.SMALL_MAX_CM:
+                        small_cnt += 1
+                    elif length_cm <= CONFIG.MEDIUM_MAX_CM:
+                        medium_cnt += 1
+                    else:
+                        large_cnt += 1
+                    detections.append(
+                        {"label": label, "conf": conf, "x1": bx1, "y1": by1, "x2": bx2, "y2": by2, "length_cm": length_cm}
+                    )
+                elif label == "flower":
+                    flower_count += 1
+                    detections.append(
+                        {"label": label, "conf": conf, "x1": bx1, "y1": by1, "x2": bx2, "y2": by2, "length_cm": 0.0}
+                    )
+
+        rendered_canvas = VisualRenderer.render_detection_canvas(cropped_rgb, detections)
+        avg_length_cm = float(np.mean(fruit_lengths)) if fruit_lengths else 0.0
+
+        record = {
+            "日時": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "圃場名": SecurityUtils.sanitize_text(field_name) or "未設定",
+            "画像名": SecurityUtils.sanitize_filename(image_name),
+            "切り取り_上(%)": int(y_range[0]),
+            "切り取り_下(%)": int(y_range[1]),
+            "切り取り_左(%)": int(x_range[0]),
+            "切り取り_右(%)": int(x_range[1]),
+            "深度閾値": round(float(depth_thresh), 2),
+            "HSV_H最小": int(hsv_min[0]),
+            "HSV_H最大": int(hsv_max[0]),
+            "HSV_S最小": int(hsv_min[1]),
+            "HSV_S最大": int(hsv_max[1]),
+            "HSV_V最小": int(hsv_min[2]),
+            "HSV_V最大": int(hsv_max[2]),
+            "1cmあたりピクセル数": round(float(px_per_cm), 2),
+            "葉面積率(%)": round(leaf_pct, 1),
+            "花数": flower_count,
+            "果実数": len(fruit_lengths),
+            "果実平均長(cm)": round(avg_length_cm, 1),
+            "Small(<=10cm)": small_cnt,
+            "Medium(<=15cm)": medium_cnt,
+            "Large(>15cm)": large_cnt,
+        }
+
+        return {
+            "canvas": rendered_canvas,
+            "leaf_pct": leaf_pct,
+            "flower_count": flower_count,
+            "fruit_count": len(fruit_lengths),
+            "avg_length_cm": avg_length_cm,
+            "small_cnt": small_cnt,
+            "medium_cnt": medium_cnt,
+            "large_cnt": large_cnt,
+            "record": record,
+        }
+
+    @staticmethod
+    def build_result_dataframe(
+        current_record: Dict[str, Any],
+        past_df: Optional[pd.DataFrame],
+    ) -> pd.DataFrame:
+        current_df = pd.DataFrame([current_record])
+        if past_df is not None and not past_df.empty:
+            combined = pd.concat([past_df, current_df], ignore_index=True)
         else:
-            df = new_row
-        return df.to_csv(index=False, encoding="utf-8-sig").encode("utf-8-sig")
-
-    @classmethod
-    def run(
-        cls,
-        engine: InferenceEngine,
-        img_rgb: np.ndarray,
-        params: AnalysisParams,
-        prev_csv_file,
-    ) -> AnalysisResult:
-        if params.pixel_per_cm <= 0:
-            raise UserInputError("1cmあたりのピクセル数は 0 より大きい値を指定してください。")
-
-        h, w = img_rgb.shape[:2]
-        y1, y2 = int(h * params.roi_top / 100), int(h * params.roi_bottom / 100)
-        x1, x2 = int(w * params.roi_left / 100), int(w * params.roi_right / 100)
-        if y1 >= y2 or x1 >= x2:
-            raise UserInputError("切り取り範囲（上下・左右）を正しく設定してください。")
-
-        roi = (y1, y2, x1, x2)
-        depth = engine.get_depth(img_rgb)
-        dets = engine.detect_objects(img_rgb, roi)
-
-        canvas = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2BGR)
-        c_depth, c_bgr = depth[y1:y2, x1:x2], canvas[y1:y2, x1:x2]
-        mask_d = cv2.threshold(c_depth, 255 - params.depth_thresh, 255, cv2.THRESH_BINARY)[1]
-        hsv = cv2.cvtColor(cv2.cvtColor(c_bgr, cv2.COLOR_BGR2RGB), cv2.COLOR_RGB2HSV)
-        mask_c = cv2.inRange(hsv, np.array(params.hsv_min), np.array(params.hsv_max))
-        leaf_mask = cv2.bitwise_and(mask_c, mask_d)
-
-        blue_bg = np.full_like(c_bgr, AppConfig.MASK_BLUE_BGR)
-        canvas[y1:y2, x1:x2] = np.where(
-            leaf_mask[:, :, None] == 255,
-            c_bgr,
-            cv2.addWeighted(c_bgr, 1 - AppConfig.OVERLAY_ALPHA, blue_bg, AppConfig.OVERLAY_ALPHA, 0),
-        )
-
-        res_img = VisualRenderer.render_detections(canvas, dets, params.pixel_per_cm, roi)
-        leaf_pct = (cv2.countNonZero(leaf_mask) / leaf_mask.size) * 100 if leaf_mask.size > 0 else 0.0
-        flowers = sum(1 for d in dets if d["class_id"] == 1)
-        fruits = sum(1 for d in dets if d["class_id"] == 0)
-
-        res_chart = VisualRenderer.render_radar_chart(leaf_pct, flowers, fruits)
-
-        opt = AppConfig.OPTIMAL_RANGE
-        comments = [
-            cls._evaluate_metric(leaf_pct, opt["min"][0], opt["max"][0], "葉面積", "％", "摘葉してください", "摘葉は控えてください。"),
-            cls._evaluate_metric(flowers, opt["min"][1] / 10, opt["max"][1] / 10, "花の数", "個", "摘花してください", "", is_int=True),
-            cls._evaluate_metric(fruits, opt["min"][2] / 10, opt["max"][2] / 10, "実の数", "個", "摘果してください", "", is_int=True),
-        ]
-
-        display_field = SecurityUtils.sanitize_text(params.field_name) or "未指定"
-        summary = (
-            f"圃場名：{display_field}\n"
-            f"葉面積率：{leaf_pct:.1f}％ 花の数：{flowers}個 実の数：{fruits}個\n"
-            f"【コメント】\n" + "\n".join(comments)
-        )
-        if not engine.active_detector:
-            summary += f"\n\n⚠️ {engine.detector_status_msg}"
-
-        csv_bytes = cls._build_csv_bytes(display_field, leaf_pct, flowers, fruits, prev_csv_file)
-        return AnalysisResult(res_img, res_chart, summary, csv_bytes)
+            combined = current_df
+        return SecurityUtils.sanitize_dataframe_for_csv(combined)
 
 
-# ==========================================
-# 6. Streamlit UI
-# ==========================================
-def render_input_panel() -> Tuple[Optional[np.ndarray], AnalysisParams, object, bool]:
-    field_name = st.text_input(
-        "圃場名",
-        value="",
-        max_chars=AppConfig.MAX_FIELD_NAME_LEN,
-        placeholder="例: 第1ハウス",
+def render_input_panel() -> Dict[str, Any]:
+    st.subheader("1. 入力・切り取り設定")
+
+    field_name = st.text_input("圃場名", value="第1ハウス", max_chars=50)
+
+    input_mode = st.radio(
+        "画像ソースを選択",
+        options=["画像をアップロード", "サンプル画像を使用"],
+        horizontal=True,
     )
 
-    uploaded_img = st.file_uploader("撮影画像をアップロード", type=["jpg", "jpeg", "png", "webp"])
+    loaded_image: Optional[Image.Image] = None
+    image_name = ""
 
-    sample_map: Dict[str, Path] = {}
-    for raw_sample in AppConfig.SAMPLE_IMAGES:
-        resolved = SecurityUtils.resolve_safe_path(raw_sample)
-        if resolved is not None:
-            sample_map[resolved.name] = resolved
-
-    selected_sample_path: Optional[Path] = None
-    if sample_map:
-        choice = st.selectbox("またはサンプル画像を選択", ["（選択しない）"] + list(sample_map.keys()))
-        if choice in sample_map:
-            selected_sample_path = sample_map[choice]
-
-    img_source: Optional[np.ndarray] = None
-    if uploaded_img is not None:
-        try:
-            img_source = SecurityUtils.load_validated_image(uploaded_img)
-        except UserInputError as e:
-            st.error(str(e))
-    elif selected_sample_path is not None:
-        with Image.open(selected_sample_path) as img:
-            img_source = np.array(img.convert("RGB"))
+    if input_mode == "画像をアップロード":
+        uploaded_file = st.file_uploader(
+            "ナスの画像をアップロード",
+            type=["jpg", "jpeg", "png", "webp"],
+        )
+        if uploaded_file is not None:
+            loaded_image, image_name = SecurityUtils.validate_and_load_image(uploaded_file)
+    else:
+        sample_choice = st.selectbox("サンプル画像", options=list(CONFIG.SAMPLE_IMAGES.keys()))
+        sample_rel_path = CONFIG.SAMPLE_IMAGES[sample_choice]
+        sample_path = SecurityUtils.safe_resolve_path(CONFIG.BASE_DIR, sample_rel_path)
+        if sample_path.exists():
+            loaded_image = ImageOps.exif_transpose(Image.open(sample_path)).convert("RGB")
+            image_name = sample_path.name
+        else:
+            st.warning(f"サンプル画像が見つかりません: {sample_rel_path}")
 
     preview_slot = st.empty()
 
-    roi_t, roi_b, roi_l, roi_r = AppConfig.DEFAULT_ROI
-    sl_t, sl_b = st.slider("上下切り取り範囲 (%)", 0, 100, (roi_t, roi_b))
-    sl_l, sl_r = st.slider("左右切り取り範囲 (%)", 0, 100, (roi_l, roi_r))
+    y_range = st.slider("上下切り取り範囲 (%)", min_value=0, max_value=100, value=(10, 90))
+    x_range = st.slider("左右切り取り範囲 (%)", min_value=0, max_value=100, value=(10, 90))
+
+    if loaded_image is not None:
+        roi_preview = VisualRenderer.render_roi_preview(np.array(loaded_image), y_range, x_range)
+        preview_slot.image(roi_preview, caption=f"切り取りプレビュー ({image_name})", use_container_width=True)
 
     with st.expander("⚙ 詳細設定（深度・HSV・サイズ基準・過去CSV）", expanded=False):
-        sl_dt = st.slider("深度しきい値", 0, 255, AppConfig.DEFAULT_DEPTH_THRESH)
-        h_min, s_min, v_min = AppConfig.DEFAULT_HSV_MIN
-        h_max, s_max, v_max = AppConfig.DEFAULT_HSV_MAX
-        sl_h1 = st.slider("H min", 0, 179, h_min)
-        sl_h2 = st.slider("H max", 0, 179, h_max)
-        sl_s1 = st.slider("S min", 0, 255, s_min)
-        sl_s2 = st.slider("S max", 0, 255, s_max)
-        sl_v1 = st.slider("V min", 0, 255, v_min)
-        sl_v2 = st.slider("V max", 0, 255, v_max)
-        sl_px_cm = st.slider("1cmあたりのピクセル数", 5.0, 100.0, AppConfig.DEFAULT_PIXEL_PER_CM, step=1.0)
-        csv_in = st.file_uploader("過去の成長ログCSV読込（任意）", type=["csv"])
+        depth_thresh = st.slider("深度閾値（手前のみ抽出）", min_value=0.0, max_value=1.0, value=0.35, step=0.05)
 
-    if img_source is not None:
-        if sl_t >= sl_b or sl_l >= sl_r:
-            preview_slot.warning("切り取り範囲は上下・左右それぞれ幅を持たせて設定してください。")
-        else:
-            roi_preview = VisualRenderer.render_roi_preview(img_source, sl_t, sl_b, sl_l, sl_r)
-            preview_slot.image(
-                roi_preview,
-                caption="入力画像プレビュー（緑枠が解析範囲）",
-                use_container_width=True,
-            )
+        col_h1, col_h2 = st.columns(2)
+        with col_h1:
+            h_min = st.number_input("HSV H最小", min_value=0, max_value=179, value=30)
+            s_min = st.number_input("HSV S最小", min_value=0, max_value=255, value=40)
+            v_min = st.number_input("HSV V最小", min_value=0, max_value=255, value=30)
+        with col_h2:
+            h_max = st.number_input("HSV H最大", min_value=0, max_value=179, value=95)
+            s_max = st.number_input("HSV S最大", min_value=0, max_value=255, value=255)
+            v_max = st.number_input("HSV V最大", min_value=0, max_value=255, value=255)
 
-    run_btn = st.button("🚀 解析実行", type="primary", use_container_width=True)
-    params = AnalysisParams(
-        field_name=field_name,
-        roi_top=sl_t,
-        roi_bottom=sl_b,
-        roi_left=sl_l,
-        roi_right=sl_r,
-        depth_thresh=sl_dt,
-        hsv_min=(sl_h1, sl_s1, sl_v1),
-        hsv_max=(sl_h2, sl_s2, sl_v2),
-        pixel_per_cm=sl_px_cm,
+        px_per_cm = st.number_input("1cmあたりのピクセル数", min_value=1.0, max_value=200.0, value=18.0, step=0.5)
+        past_csv_file = st.file_uploader("過去の解析CSV（任意）", type=["csv"])
+
+    run_clicked = st.button("解析を実行", type="primary", use_container_width=True)
+
+    return {
+        "field_name": field_name,
+        "image": loaded_image,
+        "image_name": image_name,
+        "y_range": y_range,
+        "x_range": x_range,
+        "depth_thresh": depth_thresh,
+        "hsv_min": (int(h_min), int(s_min), int(v_min)),
+        "hsv_max": (int(h_max), int(s_max), int(v_max)),
+        "px_per_cm": float(px_per_cm),
+        "past_csv_file": past_csv_file,
+        "run_clicked": run_clicked,
+    }
+
+
+def render_output_panel(params: Dict[str, Any]) -> None:
+    st.subheader("2. 解析結果・ステータス")
+
+    if not params["run_clicked"]:
+        st.info("左側のパネルで画像と切り取り範囲を設定し、「解析を実行」を押してください。")
+        return
+
+    if params["image"] is None:
+        st.warning("解析する画像を選択またはアップロードしてください。")
+        return
+
+    past_df: Optional[pd.DataFrame] = None
+    if params["past_csv_file"] is not None:
+        past_df = SecurityUtils.validate_and_load_csv(params["past_csv_file"])
+
+    with st.spinner("解析を実行中..."):
+        res = AnalysisService.run_analysis(
+            image_rgb=np.array(params["image"]),
+            image_name=params["image_name"],
+            field_name=params["field_name"],
+            y_range=params["y_range"],
+            x_range=params["x_range"],
+            depth_thresh=params["depth_thresh"],
+            hsv_min=params["hsv_min"],
+            hsv_max=params["hsv_max"],
+            px_per_cm=params["px_per_cm"],
+        )
+
+    st.image(
+        res["canvas"],
+        caption="検出結果（緑: 10cm以下 / 黄: 10〜15cm / 赤: 15cm超）",
+        use_container_width=True,
     )
-    return img_source, params, csv_in, run_btn
 
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("葉面積率", f"{res['leaf_pct']:.1f} %")
+    m2.metric("花数", f"{res['flower_count']} 個")
+    m3.metric("果実数", f"{res['fruit_count']} 本")
+    m4.metric("平均果実長", f"{res['avg_length_cm']:.1f} cm")
 
-def render_output_panel(
-    engine: InferenceEngine,
-    img_source: Optional[np.ndarray],
-    params: AnalysisParams,
-    csv_in,
-    run_btn: bool,
-) -> None:
-    if run_btn:
-        if img_source is None:
-            st.warning("画像を選択またはアップロードしてください。")
-        else:
-            with st.spinner("解析を実行中..."):
-                try:
-                    st.session_state["anal_result"] = AnalysisService.run(engine, img_source, params, csv_in)
-                except UserInputError as e:
-                    st.warning(str(e))
-                except Exception:
-                    logger.exception("Unexpected error during analysis")
-                    st.error("解析処理中にエラーが発生しました。入力データや設定を確認して再度お試しください。")
+    radar_fig = VisualRenderer.render_radar_chart(
+        res["leaf_pct"], res["flower_count"], res["fruit_count"]
+    )
+    st.pyplot(radar_fig, use_container_width=True)
+    plt.close(radar_fig)
 
-    result: Optional[AnalysisResult] = st.session_state.get("anal_result")
-    if result is not None:
-        st.image(
-            result.result_image,
-            caption="解析結果（緑:10cm以下 / 黄:10〜15cm / 赤:15cm超）",
-            use_container_width=True,
-        )
-        st.image(result.radar_chart, caption="ステータス", use_container_width=True)
-        st.text_area("サマリー", value=result.summary, height=150)
-        st.download_button(
-            label="📥 成長ログCSVダウンロード",
-            data=result.csv_bytes,
-            file_name="eggplant_growth_log.csv",
-            mime="text/csv",
-        )
-    else:
-        st.info("左側で画像を選択し、切り取り範囲を設定して「🚀 解析実行」を押してください。")
+    out_df = AnalysisService.build_result_dataframe(res["record"], past_df)
+    st.dataframe(out_df, use_container_width=True)
+
+    image_stem = SecurityUtils.sanitize_filename(Path(params["image_name"]).stem)
+    csv_filename = f"{image_stem}_解析結果.csv"
+    csv_bytes = out_df.to_csv(index=False).encode("utf-8-sig")
+    st.download_button(
+        label="解析結果をCSVでダウンロード",
+        data=csv_bytes,
+        file_name=csv_filename,
+        mime="text/csv",
+        use_container_width=True,
+    )
+
+    if len(out_df) >= 2:
+        trend_fig = VisualRenderer.render_trend_chart(out_df)
+        st.pyplot(trend_fig, use_container_width=True)
+        plt.close(trend_fig)
 
 
 def main() -> None:
-    st.title("🍆 ナス栽培状況解析アプリデモ")
-    engine = load_engine()
+    st.set_page_config(
+        page_title=CONFIG.APP_TITLE,
+        page_icon=CONFIG.APP_ICON,
+        layout="wide",
+    )
+    st.title(f"{CONFIG.APP_ICON} {CONFIG.APP_TITLE}")
+
     col_in, col_out = st.columns([5, 6], gap="large")
-    with col_in:
-        img_source, params, csv_in, run_btn = render_input_panel()
-    with col_out:
-        render_output_panel(engine, img_source, params, csv_in, run_btn)
+
+    try:
+        with col_in:
+            params = render_input_panel()
+        with col_out:
+            render_output_panel(params)
+    except ValueError as ve:
+        logger.warning("入力検証エラー: %s", ve)
+        st.error(f"入力エラー: {ve}")
+    except (FileNotFoundError, PermissionError) as fe:
+        logger.error("ファイルアクセスエラー: %s", fe)
+        st.error(f"ファイルエラー: {fe}")
+    except Exception:
+        logger.exception("解析処理中に予期しないエラーが発生しました。")
+        st.error("処理中にエラーが発生しました。入力データやモデルファイルの状態を確認してください。")
 
 
 if __name__ == "__main__":
