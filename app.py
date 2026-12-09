@@ -35,7 +35,7 @@ class AppConfig:
 
     YOLO_MODEL_REL_PATH: str = "model/eggplant_model_20261209.onnx"
     DEPTH_MODEL_ID: str = "depth-anything/Depth-Anything-V2-Small-hf"
-    SAMPLE_IMAGE_CANDIDATES: Dict[str, Tuple[str, ...]] = None  # type: ignore[assignment]
+    SAMPLE_IMAGES: Dict[str, str] = None  # type: ignore[assignment]
 
     # 出力キャンバス解像度（4:3固定）
     CANVAS_WIDTH: int = 1280
@@ -60,16 +60,10 @@ class AppConfig:
     def __post_init__(self) -> None:
         object.__setattr__(
             self,
-            "SAMPLE_IMAGE_CANDIDATES",
+            "SAMPLE_IMAGES",
             {
-                "サンプル1 (eggplant_1.jpg)": (
-                    "sample/eggplant_1.jpg",
-                    "Eggplant_growth_survey_dashboard/sample/eggplant_1.jpg",
-                ),
-                "サンプル2 (eggplant_2.jpg)": (
-                    "sample/eggplant_2.jpg",
-                    "Eggplant_growth_survey_dashboard/sample/eggplant_2.jpg",
-                ),
+                "サンプル1 (eggplant_1.jpg)": "Eggplant_growth_survey_dashboard/sample/eggplant_1.jpg",
+                "サンプル2 (eggplant_2.jpg)": "Eggplant_growth_survey_dashboard/sample/eggplant_2.jpg",
             },
         )
 
@@ -122,14 +116,6 @@ class SecurityUtils:
         except ValueError as exc:
             raise PermissionError("基準ディレクトリ外のパスへのアクセスは禁止されています。") from exc
         return resolved
-
-    @classmethod
-    def resolve_existing_sample_path(cls, candidates: Tuple[str, ...]) -> Optional[Path]:
-        for rel_path in candidates:
-            resolved = cls.safe_resolve_path(CONFIG.BASE_DIR, rel_path)
-            if resolved.exists() and resolved.is_file():
-                return resolved
-        return None
 
     @classmethod
     def validate_and_load_image(cls, uploaded_file: Any) -> Tuple[Image.Image, str]:
@@ -513,14 +499,14 @@ def render_input_panel() -> Dict[str, Any]:
         if uploaded_file is not None:
             loaded_image, image_name = SecurityUtils.validate_and_load_image(uploaded_file)
     else:
-        sample_choice = st.selectbox("サンプル画像", options=list(CONFIG.SAMPLE_IMAGE_CANDIDATES.keys()))
-        candidates = CONFIG.SAMPLE_IMAGE_CANDIDATES[sample_choice]
-        sample_path = SecurityUtils.resolve_existing_sample_path(candidates)
-        if sample_path is not None:
+        sample_choice = st.selectbox("サンプル画像", options=list(CONFIG.SAMPLE_IMAGES.keys()))
+        sample_rel_path = CONFIG.SAMPLE_IMAGES[sample_choice]
+        sample_path = SecurityUtils.safe_resolve_path(CONFIG.BASE_DIR, sample_rel_path)
+        if sample_path.exists():
             loaded_image = ImageOps.exif_transpose(Image.open(sample_path)).convert("RGB")
             image_name = sample_path.name
         else:
-            st.warning(f"サンプル画像が見つかりません: {candidates[0]}")
+            st.warning(f"サンプル画像が見つかりません: {sample_rel_path}")
 
     preview_slot = st.empty()
 
