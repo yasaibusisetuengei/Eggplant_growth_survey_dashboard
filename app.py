@@ -1,5 +1,6 @@
 import os
 import io
+import re
 import datetime
 from datetime import timezone, timedelta
 from typing import Tuple, List, Dict
@@ -26,7 +27,7 @@ except ImportError:
 # 0. ページ設定（必ず最初に実行）
 # ==========================================
 st.set_page_config(
-    page_title="ナス草勢解析システム",
+    page_title="ナス栽培状況解析アプリデモ",
     page_icon="🍆",
     layout="wide",
 )
@@ -59,10 +60,7 @@ class AppConfig:
     CLASSES = ["eggplant", "flower"]
     CLASS_COLORS = [COLORS["BOX_LARGE"], COLORS["BOX_FLOWER"]]
 
-    VARIETY_SETTINGS = {
-        "筑陽（ハウス栽培）": {"min": [20, 10, 20], "max": [95, 90, 60]},
-        "筑陽（露地栽培）": {"min": [10, 5, 10], "max": [90, 80, 50]},
-    }
+    OPTIMAL_RANGE = {"min": [20, 10, 20], "max": [95, 90, 60]}
 
     DEFAULT_SETTINGS = {
         "roi": [10, 90, 10, 90],
@@ -88,6 +86,19 @@ def _resolve_existing_path(path: str) -> str:
     if os.path.exists(prefixed):
         return prefixed
     return path
+
+
+def _sanitize_csv_text(val: str) -> str:
+    s = str(val).replace("\r", " ").replace("\n", " ").strip()
+    if s.startswith(("=", "+", "-", "@", "\t")):
+        return "'" + s
+    return s
+
+
+def _build_csv_filename(image_name: str) -> str:
+    stem, _ = os.path.splitext(os.path.basename(image_name))
+    safe_stem = re.sub(r'[\\/:*?"<>|]+', "_", stem).strip() or "eggplant"
+    return f"{safe_stem}_解析結果.csv"
 
 
 # ==========================================
@@ -281,7 +292,7 @@ class UIUtils:
         return hi_bgr
 
     @staticmethod
-    def create_radar_chart(leaf: float, flow: int, fruit: int, variety: str) -> np.ndarray:
+    def create_radar_chart(leaf: float, flow: int, fruit: int) -> np.ndarray:
         labels = ["葉面積(%)", "花数(×10個)", "実数(×10個)"]
         data = [leaf, min(flow * 10, 100), min(fruit * 10, 100)]
         angles = np.linspace(0, 2 * np.pi, 3, endpoint=False).tolist()
@@ -289,7 +300,7 @@ class UIUtils:
         angles += angles[:1]
 
         fig, ax = plt.subplots(figsize=(6, 6), subplot_kw=dict(polar=True))
-        v_set = AppConfig.VARIETY_SETTINGS.get(variety, {"min": [0, 0, 0], "max": [100, 100, 100]})
+        v_set = AppConfig.OPTIMAL_RANGE
         o_min = v_set["min"] + [v_set["min"][0]]
         o_max = v_set["max"] + [v_set["max"][0]]
 
@@ -312,12 +323,44 @@ class UIUtils:
         return np.array(Image.open(buf).convert("RGB"))
 
     @staticmethod
-    def build_csv_bytes(variety: str, leaf: float, flow: int, fruit: int, prev_csv_file) -> bytes:
+    def build_csv_bytes(
+        field_name: str,
+        image_name: str,
+        t: int,
+        b: int,
+        l: int,
+        r: int,
+        dt: int,
+        h1: int,
+        h2: int,
+        s1: int,
+        s2: int,
+        v1: int,
+        v2: int,
+        px_cm: float,
+        leaf: float,
+        flow: int,
+        fruit: int,
+        prev_csv_file,
+    ) -> bytes:
         jst = timezone(timedelta(hours=+9))
         now = datetime.datetime.now(jst).strftime("%Y-%m-%d %H:%M:%S")
         new_row = pd.DataFrame({
             "日時": [now],
-            "品種": [variety],
+            "圃場名": [_sanitize_csv_text(field_name) or "未設定"],
+            "画像名": [_sanitize_csv_text(os.path.basename(image_name))],
+            "切り取り_上(%)": [t],
+            "切り取り_下(%)": [b],
+            "切り取り_左(%)": [l],
+            "切り取り_右(%)": [r],
+            "深度しきい値": [dt],
+            "HSV_H_min": [h1],
+            "HSV_H_max": [h2],
+            "HSV_S_min": [s1],
+            "HSV_S_max": [s2],
+            "HSV_V_min": [v1],
+            "HSV_V_max": [v2],
+            "1cmあたりピクセル数": [px_cm],
             "葉面積(%)": [round(leaf, 2)],
             "花": [flow],
             "実": [fruit],
@@ -333,7 +376,8 @@ class UIUtils:
 def process_analysis(
     engine: InferenceEngine,
     img: np.ndarray,
-    variety: str,
+    field_name: str,
+    image_name: str,
     prev_csv_file,
     t: int,
     b: int,
@@ -385,9 +429,9 @@ def process_analysis(
     fruits = sum(1 for d in dets if d["class_id"] == 0)
 
     res_img = cv2.cvtColor(hi_bgr, cv2.COLOR_BGR2RGB)
-    res_chart = UIUtils.create_radar_chart(leaf_pct, flowers, fruits, variety)
+    res_chart = UIUtils.create_radar_chart(leaf_pct, flowers, fruits)
 
-    v_set = AppConfig.VARIETY_SETTINGS.get(variety, {"min": [0, 0, 0], "max": [100, 100, 100]})
+    v_set = AppConfig.OPTIMAL_RANGE
     leaf_min, leaf_max = v_set["min"][0], v_set["max"][0]
     flower_min, flower_max = v_set["min"][1] / 10, v_set["max"][1] / 10
     fruit_min, fruit_max = v_set["min"][2] / 10, v_set["max"][2] / 10
@@ -413,7 +457,9 @@ def process_analysis(
     else:
         fruit_msg = "実の数は適正範囲内です。"
 
+    display_field = field_name.strip() or "未設定"
     summary = (
+        f"圃場名：{display_field}\n"
         f"葉面積率：{leaf_pct:.1f}％ 花の数：{flowers}個 実の数：{fruits}個\n"
         f"【コメント】\n"
         f"{leaf_msg}\n"
@@ -423,21 +469,41 @@ def process_analysis(
     if not engine.active_detector:
         summary += f"\n\n⚠️ 検出モデル未ロード: {engine.detector_error}"
 
-    csv_bytes = UIUtils.build_csv_bytes(variety, leaf_pct, flowers, fruits, prev_csv_file)
-    return res_img, res_chart, summary, csv_bytes
+    csv_bytes = UIUtils.build_csv_bytes(
+        field_name,
+        image_name,
+        t,
+        b,
+        l,
+        r,
+        dt,
+        h1,
+        h2,
+        s1,
+        s2,
+        v1,
+        v2,
+        px_cm,
+        leaf_pct,
+        flowers,
+        fruits,
+        prev_csv_file,
+    )
+    csv_filename = _build_csv_filename(image_name)
+    return res_img, res_chart, summary, csv_bytes, csv_filename
 
 
 # ==========================================
 # 4. UI構築（Streamlit）
 # ==========================================
-st.title("🍆 ナス栽培状況 総合解析システム")
+st.title("🍆 ナス栽培状況解析アプリデモ")
 
 engine = load_engine()
 
 col_in, col_out = st.columns([5, 6], gap="large")
 
 with col_in:
-    variety = st.selectbox("品種・栽培方式", list(AppConfig.VARIETY_SETTINGS.keys()))
+    field_name = st.text_input("圃場名", value="", placeholder="例：第1ハウス")
 
     uploaded_img = st.file_uploader(
         "撮影画像をアップロード",
@@ -456,10 +522,13 @@ with col_in:
             selected_sample = sample_choice
 
     img_source = None
+    image_name = ""
     if uploaded_img is not None:
         img_source = np.array(Image.open(uploaded_img).convert("RGB"))
+        image_name = uploaded_img.name
     elif selected_sample is not None:
         img_source = np.array(Image.open(selected_sample).convert("RGB"))
+        image_name = os.path.basename(selected_sample)
 
     preview_slot = st.empty()
 
@@ -498,10 +567,11 @@ with col_out:
         else:
             with st.spinner("解析を実行中..."):
                 try:
-                    res_img, res_chart, summary, csv_bytes = process_analysis(
+                    res_img, res_chart, summary, csv_bytes, csv_filename = process_analysis(
                         engine,
                         img_source,
-                        variety,
+                        field_name,
+                        image_name,
                         csv_in,
                         sl_t,
                         sl_b,
@@ -516,12 +586,12 @@ with col_out:
                         sl_v2,
                         sl_px_cm,
                     )
-                    st.session_state["anal_result"] = (res_img, res_chart, summary, csv_bytes)
+                    st.session_state["anal_result"] = (res_img, res_chart, summary, csv_bytes, csv_filename)
                 except Exception as e:
                     st.error(f"解析中にエラーが発生しました: {e}")
 
     if "anal_result" in st.session_state:
-        res_img, res_chart, summary, csv_bytes = st.session_state["anal_result"]
+        res_img, res_chart, summary, csv_bytes, csv_filename = st.session_state["anal_result"]
         st.image(
             res_img,
             caption="解析結果（緑:10cm以下 / 黄:10〜15cm / 赤:15cm超）",
@@ -532,7 +602,7 @@ with col_out:
         st.download_button(
             label="📥 成長ログCSVダウンロード",
             data=csv_bytes,
-            file_name="eggplant_growth_log.csv",
+            file_name=csv_filename,
             mime="text/csv",
         )
     else:
