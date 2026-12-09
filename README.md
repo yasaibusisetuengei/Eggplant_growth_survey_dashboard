@@ -1,0 +1,2 @@
+# Eggplant_growth_survey_dashboard
+ナスの生育調査のレーダーチャートを表示する。
