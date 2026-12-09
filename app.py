@@ -62,8 +62,8 @@ class AppConfig:
             self,
             "SAMPLE_IMAGES",
             {
-                "サンプル1 (eggplant_1.jpg)": "Eggplant_growth_survey_dashboard/sample/eggplant_1.jpg",
-                "サンプル2 (eggplant_2.jpg)": "Eggplant_growth_survey_dashboard/sample/eggplant_2.jpg",
+                "サンプル1 (eggplant_1.jpg)": "sample/eggplant_1.jpg",
+                "サンプル2 (eggplant_2.jpg)": "sample/eggplant_2.jpg",
             },
         )
 
