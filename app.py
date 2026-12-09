@@ -2,7 +2,7 @@ import os
 import io
 import datetime
 from datetime import timezone, timedelta
-from typing import Tuple, List, Dict, Optional
+from typing import Tuple, List, Dict
 
 import cv2
 import numpy as np
@@ -12,6 +12,7 @@ import streamlit as st
 import pandas as pd
 from PIL import Image
 from transformers import pipeline
+from ultralytics import YOLO
 
 try:
     import matplotlib_fontja  # noqa: F401
@@ -21,23 +22,12 @@ except ImportError:
     except ImportError:
         plt.rcParams["font.sans-serif"] = ["DejaVu Sans"]
 
-try:
-    import ai_edge_litert.interpreter as tflite
-except ImportError:
-    try:
-        import tflite_runtime.interpreter as tflite
-    except ImportError:
-        try:
-            import tensorflow.lite as tflite
-        except ImportError:
-            tflite = None
-
 # ==========================================
 # 0. ページ設定（必ず最初に実行）
 # ==========================================
 st.set_page_config(
-    page_title="キュウリ草勢解析システム",
-    page_icon="🥒",
+    page_title="ナス草勢解析システム",
+    page_icon="🍆",
     layout="wide",
 )
 
@@ -47,7 +37,7 @@ st.set_page_config(
 # ==========================================
 class AppConfig:
     DEPTH_MODEL_ID = "depth-anything/Depth-Anything-V2-Small-hf"
-    YOLO_MODEL_PATH = "yolo11n.tflite"
+    YOLO_MODEL_PATH = "model/eggplant_model_20261209.onnx"
     DEVICE = 0 if torch.cuda.is_available() else -1
 
     CONF_THRESHOLD = 0.25
@@ -60,12 +50,12 @@ class AppConfig:
         "TEXT_WHITE": (0, 0, 0),
         "OVERLAY_ALPHA": 0.5,
     }
-    CLASSES = ["fruit", "flower"]
+    CLASSES = ["eggplant", "flower"]
     CLASS_COLORS = [COLORS["BOX_FRUIT"], COLORS["BOX_FLOWER"]]
 
     VARIETY_SETTINGS = {
-        "ニーナZ（抑制作型）": {"min": [20, 30, 10], "max": [40, 60, 50]},
-        "まりん（抑制作型）": {"min": [60, 50, 70], "max": [95, 100, 100]},
+        "筑陽（ハウス栽培）": {"min": [20, 10, 20], "max": [95, 90, 60]},
+        "筑陽（露地栽培）": {"min": [10, 5, 10], "max": [90, 80, 50]},
     }
 
     CSV_PLOT_CONFIG = {
@@ -82,9 +72,21 @@ class AppConfig:
     }
 
     SAMPLE_IMAGES = [
-        "sample/IMG_3396.jpg",
-        "sample/IMG_3415.jpg",
+        "Eggplant_growth_survey_dashboard/sample/eggplant_1.jpg",
+        "Eggplant_growth_survey_dashboard/sample/eggplant_2.jpg",
     ]
+
+
+def _resolve_existing_path(path: str) -> str:
+    if os.path.exists(path):
+        return path
+    alt = path.replace("Eggplant_growth_survey_dashboard/", "", 1)
+    if os.path.exists(alt):
+        return alt
+    prefixed = os.path.join("Eggplant_growth_survey_dashboard", path)
+    if os.path.exists(prefixed):
+        return prefixed
+    return path
 
 
 # ==========================================
@@ -101,10 +103,10 @@ class InferenceEngine:
         self.active_detector = False
         self.detector_error = ""
         try:
-            if tflite is None:
-                raise ImportError("TFLite Interpreter を読み込めませんでした。requirements.txt を確認してください。")
-            self.detector = tflite.Interpreter(model_path=AppConfig.YOLO_MODEL_PATH)
-            self.detector.allocate_tensors()
+            model_path = _resolve_existing_path(AppConfig.YOLO_MODEL_PATH)
+            if not os.path.exists(model_path):
+                raise FileNotFoundError(f"モデルファイルが見つかりません: {model_path}")
+            self.detector = YOLO(model_path, task="detect")
             self.active_detector = True
         except Exception as e:
             self.detector_error = str(e)
@@ -124,34 +126,30 @@ class InferenceEngine:
     def detect_objects(self, img_rgb: np.ndarray, roi: Tuple[int, int, int, int]) -> List[Dict]:
         if not self.active_detector or self.detector is None:
             return []
-        h_orig, w_orig = img_rgb.shape[:2]
         ry1, ry2, rx1, rx2 = roi
-        in_details = self.detector.get_input_details()
-        input_data = cv2.resize(
-            img_rgb, (in_details[0]["shape"][2], in_details[0]["shape"][1])
-        ).astype(np.float32) / 255.0
-        self.detector.set_tensor(in_details[0]["index"], np.expand_dims(input_data, 0))
-        self.detector.invoke()
-        output = self.detector.get_tensor(self.detector.get_output_details()[0]["index"])[0].transpose()
+        pil_img = Image.fromarray(img_rgb)
 
-        results, raw_boxes, scores, class_ids = [], [], [], []
-        for row in output:
-            score = np.max(row[4:])
-            if score > AppConfig.CONF_THRESHOLD:
-                xc, yc, w, h = row[:4]
-                real_xc, real_yc = xc * w_orig, yc * h_orig
-                if rx1 <= real_xc <= rx2 and ry1 <= real_yc <= ry2:
-                    x1, y1 = int((xc - w / 2) * w_orig), int((yc - h / 2) * h_orig)
-                    raw_boxes.append([x1, y1, int(w * w_orig), int(h * h_orig)])
-                    scores.append(float(score))
-                    class_ids.append(int(np.argmax(row[4:])))
+        results_raw = self.detector.predict(
+            source=pil_img,
+            conf=AppConfig.CONF_THRESHOLD,
+            iou=AppConfig.NMS_THRESHOLD,
+            device="cpu",
+        )
 
-        indices = cv2.dnn.NMSBoxes(raw_boxes, scores, AppConfig.CONF_THRESHOLD, AppConfig.NMS_THRESHOLD)
-        if len(indices) > 0:
-            for i in indices.flatten():
-                cls_id = class_ids[i]
-                label = AppConfig.CLASSES[cls_id] if cls_id < len(AppConfig.CLASSES) else "fruit"
-                results.append({"box": raw_boxes[i], "class_id": cls_id, "label": label})
+        results = []
+        for result in results_raw:
+            for box in result.boxes:
+                cls_id = int(box.cls)
+                label = AppConfig.CLASSES[cls_id] if cls_id < len(AppConfig.CLASSES) else "eggplant"
+                x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+                bw, bh = x2 - x1, y2 - y1
+                xc, yc = x1 + bw // 2, y1 + bh // 2
+                if rx1 <= xc <= rx2 and ry1 <= yc <= ry2:
+                    results.append({
+                        "box": [x1, y1, bw, bh],
+                        "class_id": cls_id if cls_id < len(AppConfig.CLASS_COLORS) else 0,
+                        "label": label,
+                    })
         return results
 
 
@@ -363,25 +361,26 @@ def render_csv_plots(dfs: List[pd.DataFrame]):
 # ==========================================
 # 4. UI構築（Streamlit）
 # ==========================================
-st.title("🥒 キュウリ栽培状況 総合解析システム")
+st.title("🍆 ナス栽培状況 総合解析システム")
 
 engine = load_engine()
 
-tab_anal, tab_csv = st.tabs(["🥒 草勢解析", "📊 CSVデータ解析"])
+tab_anal, tab_csv = st.tabs(["🍆 草勢解析", "📊 CSVデータ解析"])
 
 # --- タブ1: 草勢解析（初期表示） ---
 with tab_anal:
     col_in, col_out = st.columns([2, 3])
 
     with col_in:
-        variety = st.selectbox("品種・作型", list(AppConfig.VARIETY_SETTINGS.keys()))
+        variety = st.selectbox("品種・栽培方式", list(AppConfig.VARIETY_SETTINGS.keys()))
 
         uploaded_img = st.file_uploader(
             "撮影画像をアップロード",
             type=["jpg", "jpeg", "png", "webp"],
         )
 
-        existing_samples = [p for p in AppConfig.SAMPLE_IMAGES if os.path.exists(p)]
+        resolved_samples = [_resolve_existing_path(p) for p in AppConfig.SAMPLE_IMAGES]
+        existing_samples = [p for p in resolved_samples if os.path.exists(p)]
         selected_sample = None
         if existing_samples:
             sample_choice = st.selectbox(
@@ -450,7 +449,7 @@ with tab_anal:
             st.download_button(
                 label="📥 成長ログCSVダウンロード",
                 data=csv_bytes,
-                file_name="growth_log.csv",
+                file_name="eggplant_growth_log.csv",
                 mime="text/csv",
             )
         elif img_source is not None:
