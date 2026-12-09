@@ -58,12 +58,6 @@ class AppConfig:
         "筑陽（露地栽培）": {"min": [10, 5, 10], "max": [90, 80, 50]},
     }
 
-    CSV_PLOT_CONFIG = {
-        "flower": {"col": "花", "label": "花の数 (個)", "min": 3, "max": 6, "ymin": 0, "ymax": 10},
-        "fruit": {"col": "実", "label": "実の数 (個)", "min": 2, "max": 8, "ymin": 0, "ymax": 10},
-        "leaf": {"col": "葉面積(%)", "label": "葉面積率 (%)", "min": 30, "max": 70, "ymin": 0, "ymax": 100},
-    }
-
     DEFAULT_SETTINGS = {
         "roi": [10, 90, 10, 90],
         "depth_thresh": 200,
@@ -106,6 +100,16 @@ class InferenceEngine:
             model_path = _resolve_existing_path(AppConfig.YOLO_MODEL_PATH)
             if not os.path.exists(model_path):
                 raise FileNotFoundError(f"モデルファイルが見つかりません: {model_path}")
+            file_size = os.path.getsize(model_path)
+            if file_size == 0:
+                raise ValueError(f"モデルファイルが空(0 bytes)です: {model_path}")
+            with open(model_path, "rb") as f:
+                head = f.read(64)
+            if b"git-lfs" in head:
+                raise ValueError(
+                    f"モデルファイルが Git LFS ポインタのままです ({file_size} bytes)。"
+                    "実体ファイルをアップロードしてください。"
+                )
             self.detector = YOLO(model_path, task="detect")
             self.active_detector = True
         except Exception as e:
@@ -162,6 +166,20 @@ def load_engine() -> InferenceEngine:
 # 3. ユーティリティ & メインロジック
 # ==========================================
 class UIUtils:
+    @staticmethod
+    def draw_roi_preview(img_rgb: np.ndarray, t: int, b: int, l: int, r: int) -> np.ndarray:
+        h, w = img_rgb.shape[:2]
+        y1, y2 = int(h * t / 100), int(h * b / 100)
+        x1, x2 = int(w * l / 100), int(w * r / 100)
+        preview = img_rgb.copy()
+        if y1 < y2 and x1 < x2:
+            dark = (preview * 0.45).astype(np.uint8)
+            dark[y1:y2, x1:x2] = preview[y1:y2, x1:x2]
+            preview = dark
+            thickness = max(3, int(max(h, w) / 250))
+            cv2.rectangle(preview, (x1, y1), (x2, y2), (0, 255, 0), thickness)
+        return preview
+
     @staticmethod
     def draw_box(canvas, label, box, color):
         x, y, w, h = box
@@ -318,46 +336,6 @@ def process_analysis(
     return res_img, res_chart, summary, csv_bytes
 
 
-def create_sample_df(no: int) -> pd.DataFrame:
-    dates = pd.date_range(start="2026-05-01", periods=10, freq="D")
-    return pd.DataFrame({
-        "日時": dates.strftime("%Y-%m-%d %H:%M:%S"),
-        "品種": [f"サンプル{no}"] * 10,
-        "葉面積(%)": np.clip(np.random.normal(50 if no == 1 else 30, 5, 10), 0, 100),
-        "花": np.random.randint(2, 8, 10),
-        "実": np.random.randint(1, 5, 10),
-    })
-
-
-def render_csv_plots(dfs: List[pd.DataFrame]):
-    for _, cfg in AppConfig.CSV_PLOT_CONFIG.items():
-        fig, ax = plt.subplots(figsize=(17, 11))
-        ax.axhspan(cfg["min"], cfg["max"], color="green", alpha=0.1, label="適正範囲")
-        for i, df in enumerate(dfs):
-            df = df.copy()
-            df["日時"] = pd.to_datetime(df["日時"])
-            df = df.sort_values("日時")
-            ax.plot(
-                df["日時"],
-                df[cfg["col"]],
-                marker="o",
-                linewidth=8,
-                markersize=16,
-                label=f"データ {i + 1}",
-            )
-        ax.set_ylim(cfg["ymin"], cfg["ymax"])
-        ax.set_title(f"{cfg['label']} の推移", fontsize=39, fontweight="bold", pad=20)
-        ax.set_ylabel(cfg["label"], fontsize=32)
-        ax.set_xlabel("日時", fontsize=32)
-        ax.tick_params(axis="both", labelsize=29)
-        ax.tick_params(axis="x", rotation=45)
-        ax.legend(fontsize=30, loc="upper right", frameon=True, shadow=True)
-        ax.grid(True, linestyle="--", alpha=0.7)
-        fig.tight_layout()
-        st.pyplot(fig)
-        plt.close(fig)
-
-
 # ==========================================
 # 4. UI構築（Streamlit）
 # ==========================================
@@ -365,126 +343,102 @@ st.title("🍆 ナス栽培状況 総合解析システム")
 
 engine = load_engine()
 
-tab_anal, tab_csv = st.tabs(["🍆 草勢解析", "📊 CSVデータ解析"])
+col_in, col_out = st.columns([2, 3])
 
-# --- タブ1: 草勢解析（初期表示） ---
-with tab_anal:
-    col_in, col_out = st.columns([2, 3])
+with col_in:
+    variety = st.selectbox("品種・栽培方式", list(AppConfig.VARIETY_SETTINGS.keys()))
 
-    with col_in:
-        variety = st.selectbox("品種・栽培方式", list(AppConfig.VARIETY_SETTINGS.keys()))
+    uploaded_img = st.file_uploader(
+        "撮影画像をアップロード",
+        type=["jpg", "jpeg", "png", "webp"],
+    )
 
-        uploaded_img = st.file_uploader(
-            "撮影画像をアップロード",
-            type=["jpg", "jpeg", "png", "webp"],
+    resolved_samples = [_resolve_existing_path(p) for p in AppConfig.SAMPLE_IMAGES]
+    existing_samples = [p for p in resolved_samples if os.path.exists(p)]
+    selected_sample = None
+    if existing_samples:
+        sample_choice = st.selectbox(
+            "またはサンプル画像を選択",
+            ["（選択しない）"] + existing_samples,
         )
+        if sample_choice != "（選択しない）":
+            selected_sample = sample_choice
 
-        resolved_samples = [_resolve_existing_path(p) for p in AppConfig.SAMPLE_IMAGES]
-        existing_samples = [p for p in resolved_samples if os.path.exists(p)]
-        selected_sample = None
-        if existing_samples:
-            sample_choice = st.selectbox(
-                "またはサンプル画像を選択",
-                ["（選択しない）"] + existing_samples,
-            )
-            if sample_choice != "（選択しない）":
-                selected_sample = sample_choice
+    img_source = None
+    if uploaded_img is not None:
+        img_source = np.array(Image.open(uploaded_img).convert("RGB"))
+    elif selected_sample is not None:
+        img_source = np.array(Image.open(selected_sample).convert("RGB"))
 
-        with st.expander("🌱 草勢解析パラメータ設定", expanded=False):
-            s = AppConfig.DEFAULT_SETTINGS
-            sl_t = st.slider("上切り取り範囲%", 0, 100, s["roi"][0])
-            sl_b = st.slider("下切り取り範囲%", 0, 100, s["roi"][1])
-            sl_l = st.slider("左切り取り範囲%", 0, 100, s["roi"][2])
-            sl_r = st.slider("右切り取り範囲%", 0, 100, s["roi"][3])
-            sl_dt = st.slider("深度しきい値", 0, 255, s["depth_thresh"])
-            sl_h1 = st.slider("H min", 0, 179, s["hsv_min"][0])
-            sl_h2 = st.slider("H max", 0, 179, s["hsv_max"][0])
-            sl_s1 = st.slider("S min", 0, 255, s["hsv_min"][1])
-            sl_s2 = st.slider("S max", 0, 255, s["hsv_max"][1])
-            sl_v1 = st.slider("V min", 0, 255, s["hsv_min"][2])
-            sl_v2 = st.slider("V max", 0, 255, s["hsv_max"][2])
-            csv_in = st.file_uploader("過去の成長ログCSV読込（任意）", type=["csv"])
+    # 入力画像のプレビュー表示領域（スライダーの上）
+    preview_slot = st.empty()
 
-        run_btn = st.button("🚀 解析実行", type="primary", use_container_width=True)
+    with st.expander("🌱 草勢解析パラメータ設定（切り取り範囲・HSV等）", expanded=(img_source is not None)):
+        s = AppConfig.DEFAULT_SETTINGS
+        sl_t = st.slider("上切り取り範囲%", 0, 100, s["roi"][0])
+        sl_b = st.slider("下切り取り範囲%", 0, 100, s["roi"][1])
+        sl_l = st.slider("左切り取り範囲%", 0, 100, s["roi"][2])
+        sl_r = st.slider("右切り取り範囲%", 0, 100, s["roi"][3])
+        sl_dt = st.slider("深度しきい値", 0, 255, s["depth_thresh"])
+        sl_h1 = st.slider("H min", 0, 179, s["hsv_min"][0])
+        sl_h2 = st.slider("H max", 0, 179, s["hsv_max"][0])
+        sl_s1 = st.slider("S min", 0, 255, s["hsv_min"][1])
+        sl_s2 = st.slider("S max", 0, 255, s["hsv_max"][1])
+        sl_v1 = st.slider("V min", 0, 255, s["hsv_min"][2])
+        sl_v2 = st.slider("V max", 0, 255, s["hsv_max"][2])
+        csv_in = st.file_uploader("過去の成長ログCSV読込（任意）", type=["csv"])
 
-    with col_out:
-        img_source = None
-        if uploaded_img is not None:
-            img_source = np.array(Image.open(uploaded_img).convert("RGB"))
-        elif selected_sample is not None:
-            img_source = np.array(Image.open(selected_sample).convert("RGB"))
-
-        if run_btn:
-            if img_source is None:
-                st.warning("画像を選択またはアップロードしてください。")
-            else:
-                with st.spinner("解析を実行中..."):
-                    try:
-                        res_img, res_chart, summary, csv_bytes = process_analysis(
-                            engine,
-                            img_source,
-                            variety,
-                            csv_in,
-                            sl_t,
-                            sl_b,
-                            sl_l,
-                            sl_r,
-                            sl_dt,
-                            sl_h1,
-                            sl_h2,
-                            sl_s1,
-                            sl_s2,
-                            sl_v1,
-                            sl_v2,
-                        )
-                        st.session_state["anal_result"] = (res_img, res_chart, summary, csv_bytes)
-                    except Exception as e:
-                        st.error(f"解析中にエラーが発生しました: {e}")
-
-        if "anal_result" in st.session_state:
-            res_img, res_chart, summary, csv_bytes = st.session_state["anal_result"]
-            st.image(res_img, caption="解析結果", use_container_width=True)
-            st.image(res_chart, caption="ステータス", use_container_width=True)
-            st.text_area("サマリー", value=summary, height=150)
-            st.download_button(
-                label="📥 成長ログCSVダウンロード",
-                data=csv_bytes,
-                file_name="eggplant_growth_log.csv",
-                mime="text/csv",
-            )
-        elif img_source is not None:
-            st.image(img_source, caption="入力画像プレビュー", use_container_width=True)
-
-
-# --- タブ2: 時系列データ解析 ---
-with tab_csv:
-    st.subheader("📊 時系列データ解析")
-
-    c1, c2 = st.columns(2)
-    with c1:
-        csv_f1 = st.file_uploader("分析データ1", type=["csv"], key="csv_f1")
-        if st.button("📋 サンプル1読込", key="btn_s1"):
-            st.session_state["sample_df1"] = create_sample_df(1)
-    with c2:
-        csv_f2 = st.file_uploader("比較用データ（任意）", type=["csv"], key="csv_f2")
-        if st.button("📋 サンプル2読込", key="btn_s2"):
-            st.session_state["sample_df2"] = create_sample_df(2)
-
-    dfs_to_plot: List[pd.DataFrame] = []
-    if csv_f1 is not None:
-        csv_f1.seek(0)
-        dfs_to_plot.append(pd.read_csv(csv_f1))
-    elif "sample_df1" in st.session_state:
-        dfs_to_plot.append(st.session_state["sample_df1"])
-
-    if csv_f2 is not None:
-        csv_f2.seek(0)
-        dfs_to_plot.append(pd.read_csv(csv_f2))
-    elif "sample_df2" in st.session_state:
-        dfs_to_plot.append(st.session_state["sample_df2"])
-
-    if st.button("📈 グラフを更新", type="primary", use_container_width=True):
-        if not dfs_to_plot:
-            st.warning("CSVファイルをアップロードするか、サンプルを読み込んでください。")
+    if img_source is not None:
+        if sl_t >= sl_b or sl_l >= sl_r:
+            preview_slot.warning("切り取り範囲は「上 < 下」「左 < 右」になるように設定してください。")
         else:
-            render_csv_plots(dfs_to_plot)
+            roi_preview = UIUtils.draw_roi_preview(img_source, sl_t, sl_b, sl_l, sl_r)
+            preview_slot.image(
+                roi_preview,
+                caption="入力画像プレビュー（緑枠が解析範囲）",
+                use_container_width=True,
+            )
+
+    run_btn = st.button("🚀 解析実行", type="primary", use_container_width=True)
+
+with col_out:
+    if run_btn:
+        if img_source is None:
+            st.warning("画像を選択またはアップロードしてください。")
+        else:
+            with st.spinner("解析を実行中..."):
+                try:
+                    res_img, res_chart, summary, csv_bytes = process_analysis(
+                        engine,
+                        img_source,
+                        variety,
+                        csv_in,
+                        sl_t,
+                        sl_b,
+                        sl_l,
+                        sl_r,
+                        sl_dt,
+                        sl_h1,
+                        sl_h2,
+                        sl_s1,
+                        sl_s2,
+                        sl_v1,
+                        sl_v2,
+                    )
+                    st.session_state["anal_result"] = (res_img, res_chart, summary, csv_bytes)
+                except Exception as e:
+                    st.error(f"解析中にエラーが発生しました: {e}")
+
+    if "anal_result" in st.session_state:
+        res_img, res_chart, summary, csv_bytes = st.session_state["anal_result"]
+        st.image(res_img, caption="解析結果", use_container_width=True)
+        st.image(res_chart, caption="ステータス", use_container_width=True)
+        st.text_area("サマリー", value=summary, height=150)
+        st.download_button(
+            label="📥 成長ログCSVダウンロード",
+            data=csv_bytes,
+            file_name="eggplant_growth_log.csv",
+            mime="text/csv",
+        )
+    else:
+        st.info("左側で画像をアップロードして切り取り範囲を設定し、「🚀 解析実行」を押してください。")
