@@ -43,15 +43,20 @@ class AppConfig:
     CONF_THRESHOLD = 0.25
     NMS_THRESHOLD = 0.45
 
+    DISPLAY_WIDTH = 640
+    DISPLAY_HEIGHT = 480
+
     COLORS = {
         "MASK_BLUE": (255, 100, 0),
-        "BOX_FRUIT": (0, 0, 255),
+        "BOX_SMALL": (0, 220, 0),     # 緑 (BGR): 10cm以下
+        "BOX_MEDIUM": (0, 200, 255),  # 黄 (BGR): 10cm超〜15cm以下
+        "BOX_LARGE": (0, 0, 255),     # 赤 (BGR): 15cm超
         "BOX_FLOWER": (0, 255, 255),
         "TEXT_WHITE": (0, 0, 0),
         "OVERLAY_ALPHA": 0.5,
     }
     CLASSES = ["eggplant", "flower"]
-    CLASS_COLORS = [COLORS["BOX_FRUIT"], COLORS["BOX_FLOWER"]]
+    CLASS_COLORS = [COLORS["BOX_LARGE"], COLORS["BOX_FLOWER"]]
 
     VARIETY_SETTINGS = {
         "筑陽（ハウス栽培）": {"min": [20, 10, 20], "max": [95, 90, 60]},
@@ -63,6 +68,7 @@ class AppConfig:
         "depth_thresh": 200,
         "hsv_min": [30, 10, 0],
         "hsv_max": [90, 255, 255],
+        "pixel_per_cm": 25.0,
     }
 
     SAMPLE_IMAGES = [
@@ -167,6 +173,23 @@ def load_engine() -> InferenceEngine:
 # ==========================================
 class UIUtils:
     @staticmethod
+    def fit_display_image(
+        img_rgb: np.ndarray,
+        target_w: int = AppConfig.DISPLAY_WIDTH,
+        target_h: int = AppConfig.DISPLAY_HEIGHT,
+    ) -> np.ndarray:
+        """アスペクト比を保ったまま一定サイズ(target_w x target_h)のキャンバスに収める"""
+        h, w = img_rgb.shape[:2]
+        scale = min(target_w / w, target_h / h)
+        new_w, new_h = max(1, int(w * scale)), max(1, int(h * scale))
+        resized = cv2.resize(img_rgb, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        canvas = np.full((target_h, target_w, 3), 240, dtype=np.uint8)
+        x_off = (target_w - new_w) // 2
+        y_off = (target_h - new_h) // 2
+        canvas[y_off : y_off + new_h, x_off : x_off + new_w] = resized
+        return canvas
+
+    @staticmethod
     def draw_roi_preview(img_rgb: np.ndarray, t: int, b: int, l: int, r: int) -> np.ndarray:
         h, w = img_rgb.shape[:2]
         y1, y2 = int(h * t / 100), int(h * b / 100)
@@ -181,15 +204,37 @@ class UIUtils:
         return preview
 
     @staticmethod
-    def draw_box(canvas, label, box, color):
-        x, y, w, h = box
-        thickness = max(2, int(canvas.shape[0] / 600))
-        font_scale = max(0.7, canvas.shape[0] / 1200)
-        cv2.rectangle(canvas, (x, y), (x + w, y + h), color, thickness * 2)
-        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness)
-        text_y = max(th + 10, y)
-        cv2.rectangle(canvas, (x, text_y - th - 10), (x + tw, text_y), color, -1)
-        cv2.putText(canvas, label, (x, text_y - 5), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (0, 0, 0), thickness, cv2.LINE_AA)
+    def _get_size_style(length_cm: float) -> Tuple[str, Tuple[int, int, int]]:
+        if length_cm <= 10.0:
+            return "Small", AppConfig.COLORS["BOX_SMALL"]
+        elif length_cm <= 15.0:
+            return "Medium", AppConfig.COLORS["BOX_MEDIUM"]
+        else:
+            return "Large", AppConfig.COLORS["BOX_LARGE"]
+
+    @staticmethod
+    def draw_detections(canvas: np.ndarray, dets: List[Dict], pixel_per_cm: float):
+        h = canvas.shape[0]
+        thickness = max(2, int(h / 600))
+        font_scale = max(0.6, h / 1200)
+        fruit_idx = 1
+
+        for d in dets:
+            x, y, bw, bh = d["box"]
+            if d["label"] == "eggplant":
+                length_cm = max(bw, bh) / pixel_per_cm
+                size_tag, color = UIUtils._get_size_style(length_cm)
+                label_txt = f"{size_tag} #{fruit_idx} ({length_cm:.1f}cm)"
+                fruit_idx += 1
+            else:
+                color = AppConfig.CLASS_COLORS[d["class_id"]]
+                label_txt = d["label"].upper()
+
+            cv2.rectangle(canvas, (x, y), (x + bw, y + bh), color, thickness * 2)
+            (_, th), _ = cv2.getTextSize(label_txt, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness)
+            text_y = max(th + 8, y - 6)
+            cv2.putText(canvas, label_txt, (x, text_y), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (0, 0, 0), thickness + 2, cv2.LINE_AA)
+            cv2.putText(canvas, label_txt, (x, text_y), cv2.FONT_HERSHEY_SIMPLEX, font_scale, color, thickness, cv2.LINE_AA)
 
     @staticmethod
     def create_radar_chart(leaf: float, flow: int, fruit: int, variety: str) -> np.ndarray:
@@ -255,6 +300,7 @@ def process_analysis(
     s2: int,
     v1: int,
     v2: int,
+    px_cm: float,
 ):
     h, w = img.shape[:2]
     y1, y2 = int(h * t / 100), int(h * b / 100)
@@ -286,8 +332,7 @@ def process_analysis(
         ),
     )
     cv2.rectangle(canvas, (x1, y1), (x2, y2), (255, 255, 255), 2)
-    for d in dets:
-        UIUtils.draw_box(canvas, d["label"].upper(), d["box"], AppConfig.CLASS_COLORS[d["class_id"]])
+    UIUtils.draw_detections(canvas, dets, px_cm)
 
     leaf_pct = (cv2.countNonZero(leaf_mask) / leaf_mask.size) * 100
     flowers = sum(1 for d in dets if d["class_id"] == 1)
@@ -370,16 +415,13 @@ with col_in:
     elif selected_sample is not None:
         img_source = np.array(Image.open(selected_sample).convert("RGB"))
 
-    # 入力画像のプレビュー表示領域（切り取りスライダーの上）
     preview_slot = st.empty()
 
-    # 上下・左右それぞれ1本のレンジスライダーで調節
     s = AppConfig.DEFAULT_SETTINGS
     sl_t, sl_b = st.slider("上下切り取り範囲 (%)", 0, 100, (s["roi"][0], s["roi"][1]))
     sl_l, sl_r = st.slider("左右切り取り範囲 (%)", 0, 100, (s["roi"][2], s["roi"][3]))
 
-    # 切り取り範囲以外は詳細設定アコーディオン（デフォルトで閉じる）
-    with st.expander("⚙ 詳細設定（深度・HSV・過去CSV）", expanded=False):
+    with st.expander("⚙ 詳細設定（深度・HSV・サイズ基準・過去CSV）", expanded=False):
         sl_dt = st.slider("深度しきい値", 0, 255, s["depth_thresh"])
         sl_h1 = st.slider("H min", 0, 179, s["hsv_min"][0])
         sl_h2 = st.slider("H max", 0, 179, s["hsv_max"][0])
@@ -387,6 +429,7 @@ with col_in:
         sl_s2 = st.slider("S max", 0, 255, s["hsv_max"][1])
         sl_v1 = st.slider("V min", 0, 255, s["hsv_min"][2])
         sl_v2 = st.slider("V max", 0, 255, s["hsv_max"][2])
+        sl_px_cm = st.slider("1cmあたりのピクセル数", 5.0, 100.0, s["pixel_per_cm"], step=1.0)
         csv_in = st.file_uploader("過去の成長ログCSV読込（任意）", type=["csv"])
 
     if img_source is not None:
@@ -395,9 +438,9 @@ with col_in:
         else:
             roi_preview = UIUtils.draw_roi_preview(img_source, sl_t, sl_b, sl_l, sl_r)
             preview_slot.image(
-                roi_preview,
+                UIUtils.fit_display_image(roi_preview),
                 caption="入力画像プレビュー（緑枠が解析範囲）",
-                use_container_width=True,
+                width=AppConfig.DISPLAY_WIDTH,
             )
 
     run_btn = st.button("🚀 解析実行", type="primary", use_container_width=True)
@@ -425,6 +468,7 @@ with col_out:
                         sl_s2,
                         sl_v1,
                         sl_v2,
+                        sl_px_cm,
                     )
                     st.session_state["anal_result"] = (res_img, res_chart, summary, csv_bytes)
                 except Exception as e:
@@ -432,8 +476,12 @@ with col_out:
 
     if "anal_result" in st.session_state:
         res_img, res_chart, summary, csv_bytes = st.session_state["anal_result"]
-        st.image(res_img, caption="解析結果", use_container_width=True)
-        st.image(res_chart, caption="ステータス", use_container_width=True)
+        st.image(
+            UIUtils.fit_display_image(res_img),
+            caption="解析結果（緑:10cm以下 / 黄:10〜15cm / 赤:15cm超）",
+            width=AppConfig.DISPLAY_WIDTH,
+        )
+        st.image(res_chart, caption="ステータス", width=480)
         st.text_area("サマリー", value=summary, height=150)
         st.download_button(
             label="📥 成長ログCSVダウンロード",
