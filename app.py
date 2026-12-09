@@ -43,8 +43,7 @@ class AppConfig:
     CONF_THRESHOLD = 0.25
     NMS_THRESHOLD = 0.45
 
-    # 表示サイズ（画面上の見た目は 640px 幅、内部描画は 2倍の 1280x960 で高精細化）
-    DISPLAY_WIDTH = 640
+    # 内部キャンバスを 1280x960 (4:3) に統一して表示崩れを防止
     RENDER_WIDTH = 1280
     RENDER_HEIGHT = 960
 
@@ -227,7 +226,6 @@ class UIUtils:
         """高精細キャンバス(1280x960)に画像を配置してから枠・文字を描画する"""
         hi_bgr, scale, x_off, y_off = UIUtils.fit_display_image(canvas_bgr)
 
-        # ROI白枠を高精細描画
         ry1, ry2, rx1, rx2 = roi
         cv2.rectangle(
             hi_bgr,
@@ -436,7 +434,7 @@ st.title("🍆 ナス栽培状況 総合解析システム")
 
 engine = load_engine()
 
-col_in, col_out = st.columns([2, 3])
+col_in, col_out = st.columns([5, 6], gap="large")
 
 with col_in:
     variety = st.selectbox("品種・栽培方式", list(AppConfig.VARIETY_SETTINGS.keys()))
@@ -488,7 +486,7 @@ with col_in:
             preview_slot.image(
                 roi_preview,
                 caption="入力画像プレビュー（緑枠が解析範囲）",
-                width=AppConfig.DISPLAY_WIDTH,
+                use_container_width=True,
             )
 
     run_btn = st.button("🚀 解析実行", type="primary", use_container_width=True)
@@ -527,9 +525,9 @@ with col_out:
         st.image(
             res_img,
             caption="解析結果（緑:10cm以下 / 黄:10〜15cm / 赤:15cm超）",
-            width=AppConfig.DISPLAY_WIDTH,
+            use_container_width=True,
         )
-        st.image(res_chart, caption="ステータス", width=480)
+        st.image(res_chart, caption="ステータス", use_container_width=True)
         st.text_area("サマリー", value=summary, height=150)
         st.download_button(
             label="📥 成長ログCSVダウンロード",
