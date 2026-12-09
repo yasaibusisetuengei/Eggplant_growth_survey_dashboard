@@ -50,10 +50,16 @@ class AppConfig:
 
     YOLO_MODEL_REL_PATH: str = "model/eggplant_model_20261209.onnx"
     DEPTH_MODEL_ID: str = "depth-anything/Depth-Anything-V2-Small-hf"
-    SAMPLE_IMAGE_KEYS: Dict[str, str] = field(
+    SAMPLE_IMAGE_CANDIDATES: Dict[str, Tuple[str, ...]] = field(
         default_factory=lambda: {
-            "サンプル1 (eggplant_1)": "eggplant_1",
-            "サンプル2 (eggplant_2)": "eggplant_2",
+            "サンプル1 (eggplant_1.jpg)": (
+                "sample/eggplant_1.jpg",
+                "Eggplant_growth_survey_dashboard/sample/eggplant_1.jpg",
+            ),
+            "サンプル2 (eggplant_2.jpg)": (
+                "sample/eggplant_2.jpg",
+                "Eggplant_growth_survey_dashboard/sample/eggplant_2.jpg",
+            ),
         }
     )
 
@@ -165,31 +171,11 @@ class SecurityUtils:
         return resolved
 
     @classmethod
-    def resolve_existing_sample_path(cls, sample_stem: str) -> Optional[Path]:
-        """BASE_DIR配下から大文字小文字や配置差を吸収してサンプル画像を安全に検索する"""
-        direct_candidates = [
-            f"sample/{sample_stem}{ext}" for ext in CONFIG.ALLOWED_IMAGE_EXTS
-        ] + [
-            f"Eggplant_growth_survey_dashboard/sample/{sample_stem}{ext}" for ext in CONFIG.ALLOWED_IMAGE_EXTS
-        ]
-        for rel_path in direct_candidates:
+    def resolve_existing_sample_path(cls, candidates: Tuple[str, ...]) -> Optional[Path]:
+        for rel_path in candidates:
             resolved = cls.safe_resolve_path(CONFIG.BASE_DIR, rel_path)
             if resolved.exists() and resolved.is_file():
                 return resolved
-
-        base_resolved = CONFIG.BASE_DIR.resolve()
-        target_lower = sample_stem.lower()
-        for path in base_resolved.rglob("*"):
-            if path.is_symlink() or not path.is_file():
-                continue
-            if path.suffix.lower() not in CONFIG.ALLOWED_IMAGE_EXTS:
-                continue
-            if target_lower in path.stem.lower():
-                try:
-                    path.resolve().relative_to(base_resolved)
-                    return path.resolve()
-                except ValueError:
-                    continue
         return None
 
     @classmethod
@@ -591,14 +577,14 @@ def render_input_panel() -> AnalysisParams:
         if uploaded_file is not None:
             loaded_image, image_name = SecurityUtils.validate_and_load_image(uploaded_file)
     else:
-        sample_choice = st.selectbox("サンプル画像", options=list(CONFIG.SAMPLE_IMAGE_KEYS.keys()))
-        sample_stem = CONFIG.SAMPLE_IMAGE_KEYS[sample_choice]
-        sample_path = SecurityUtils.resolve_existing_sample_path(sample_stem)
+        sample_choice = st.selectbox("サンプル画像", options=list(CONFIG.SAMPLE_IMAGE_CANDIDATES.keys()))
+        candidates = CONFIG.SAMPLE_IMAGE_CANDIDATES[sample_choice]
+        sample_path = SecurityUtils.resolve_existing_sample_path(candidates)
         if sample_path is not None:
             loaded_image = ImageOps.exif_transpose(Image.open(sample_path)).convert("RGB")
             image_name = sample_path.name
         else:
-            st.warning(f"サンプル画像が見つかりません（{sample_stem}）。画像をアップロードしてご利用ください。")
+            st.warning(f"サンプル画像が見つかりません: {candidates[0]}")
 
     preview_slot = st.empty()
     y_range = st.slider("上下切り取り範囲 (%)", min_value=0, max_value=100, value=(10, 90))
